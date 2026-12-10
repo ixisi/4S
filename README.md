@@ -23,6 +23,7 @@ This single-file reference explains the language syntax, commands, values, units
   - [Packed data and sprites](#packed-data-and-sprites)
   - [Sprite animations](#sprite-animations)
   - [3D objects, imports, and animation](#real-3d-renderer)
+  - [View blocks and object properties](#view-blocks-and-object-properties)
   - [Camera-view textures and clipping planes](#camera-view-textures-and-clipping-planes)
   - [Shaders](#shader-renderer)
 - [Input and timing](#input-and-timing)
@@ -59,6 +60,27 @@ textures remain relative to the model file. The base folder is captured when
 you press Execute and stays fixed until the next Execute. For example,
 `path:"models/object.glb"` in File mode refers to a `models` folder beside the
 selected entry program.
+
+### Check Script
+
+In the OBS script settings, choose a file or enter a script, then press **Check
+Script**. Read the result in the OBS log. The checker compiles the script and
+its includes without executing commands or stopping the current program.
+It reports the file and line for compiler errors, checks canvas and renderer
+arguments, literal wait units, explicit label targets, and calls to declared functions.
+The engine validates values that depend on live state when the command runs.
+`!!engine | run` checks its destination before handing off.
+
+A successful check reports elapsed time in milliseconds for setup, compilation,
+and validation. It also shows the file with the most time spent compiling
+statements and the slowest statement with its file and line. File loading and
+include expansion are part of the overall check. These measurements describe
+checking the script. Runtime command timings appear in the diagnostics below.
+
+With `!!engine | diagnostics | on |+|`, an engine tick that exceeds twice
+its work budget and lasts over 12 ms can log the slowest measured command
+with its file, line, and duration. The warning is limited to once every
+five seconds.
 
 ### Switching OBS scenes
 
@@ -136,8 +158,10 @@ widgets or source methods. Native workers cannot execute super commands.
 | `!!engine \| budget \| 6ms` | Set the work budget for subsequent ticks within the existing 1–20 ms range. Bare numbers mean milliseconds; `0.006s` also means 6 ms. Expressions and variables are not accepted. |
 | `!!engine \| diagnostics \| on` | Collect detailed command timings. `off` stops measuring but retains the records. Execute/restart clears them. |
 | `!!engine \| preload \| models \| "model.glb"` | Prepare explicitly listed models in memory for later imports. See [model preloading](#model-preloading). |
+| `!!engine \| run \| file:"games/main.txt"` | Load another program and start it in the current scene with fresh variables, tasks, workers, and handlers. |
 | `!!engine \| restart` | Reset, reload and execute the current program. File mode rereads the executed entry file and includes. Text/Input mode reuses the text originally executed, even if the UI field changed. |
 | `!!engine \| stop` | Stop the whole program, including tasks, handlers and automatic model animation scheduling. Wait for Execute; scene/focus changes do not resume it. |
+| `!!engine \| quit` | Close the standalone game window after cleanup. In OBS, reset the current program and release its resources. Press Execute to run it again. |
 
 `change`, `focus`, and `error` remain aliases for `on_scene_change`,
 `on_focus_loss`, and `on_error`. Scene `clear/refresh` mean reset-and-wait;
@@ -146,7 +170,11 @@ Scene refresh does not reload the engine Lua file or restart automatically.
 
 Execute/restart resets these rules and restores the budget from the engine UI;
 headers can apply them again. Without a focus rule, execution continues after
-losing focus. Without an error rule, existing error behavior is unchanged.
+losing focus. Without an error rule, a fatal error stops the whole program,
+including callers, tasks, handlers, sounds, model playback and GPU emitters. OBS reports
+the error and stack trace in its log; it does not replace the scene with an
+error screen. Studio and Player abort the playtest and show a black error
+screen with the diagnostic. They do not resume on keyboard/mouse input.
 Normal failure records such as `{ok:0,error:...}` and worker `error` states are
 data, not fatal script errors.
 
@@ -160,6 +188,58 @@ Reset, restart, and stop prevent subsequent commands from executing. Saved
 values remain in OBS settings, and pre-existing scene sources remain in place.
 Restart uses the original program location and scene dimensions. Press Execute
 after changing scene resolution to use the new dimensions.
+
+#### Run another program
+
+```text
+!!engine | run | file:"games/main.txt" |+|
+```
+
+The path is relative to the running entry file, or the engine folder in Text
+and Input modes. You can pass a string variable to `file:`. The engine reads
+and compiles the destination and its includes before switching. If preparation
+fails, it logs the error and the current program continues. Commands that
+depend on live state are checked when the destination runs.
+
+On success, the current program ends after the command and releases its
+resources. The destination begins on the next tick in the same scene.
+Its entry file becomes the base for relative paths and subsequent restarts.
+
+Attach handlers to a handoff by adding their names and blocks.
+
+```text
+!!engine | run | file:"game/main.txt"
+    | failed | { !log | event.error |+| }
+    | ready | { !log | "Game is ready" |+| }
+    | changed | level == 2 | {
+        !!engine | run | file:"levels/level2.txt" |+|
+    }
+    | finished | { !log | event.result.score |+| }
+|+|
+```
+
+| Handler | When it runs | Event fields |
+| --- | --- | --- |
+| `failed` | Preparation fails. The handler runs in the caller's scope and the caller continues. | `event.file`, `event.error` |
+| `changed` | The destination's condition first evaluates to true or a nonzero number. The engine checks it each tick. | `event.file`, `event.condition`, `event.value` |
+| `ready` | The destination executes `!!engine \| ready \|+\|`. | `event.file` |
+| `finished` | The destination executes `!!engine \| finished \|+\|`, with optional `result:value`. | `event.file`, `event.result` if supplied |
+
+Each handler runs once. A run can have several `changed` conditions and one of
+each other handler. Destination handlers read variables from the new program.
+Relative paths in their commands resolve beside the destination file. In the
+example, `levels/level2.txt` is relative to `game/main.txt`.
+
+In the destination, signal readiness after initialization and send a result
+when the player completes the game.
+
+```text
+!!engine | ready |+|
+!!engine | finished | result:{score:score} |+|
+```
+
+`finished` signals completion while the destination keeps running. Its handler
+can call `!!engine | run | file:"../main.txt" |+|` to start the menu again.
 
 #### Model preloading
 
@@ -255,15 +335,15 @@ Paste this into **OUTPUT: TEXT** and press **Execute**. It creates its own rende
 
 ```text
 !renderer | create | name:HelloView | kind:pixel | width:640 | height:360 |+|
-!canvas | create | name:HelloView | width:320 | height:180 |+|
-!canvas | fill | red:8 | green:16 | blue:35 |+|
-!canvas | circle | x:160 | y:90 | radius:34 | red:255 | green:210 | blue:35 |+|
-!canvas | text | text:"HELLO" | x:142 | y:133 | scale:2 | red:255 | green:255 | blue:255 |+|
-!canvas | update |+|
+!canvas | create | name:HelloView,width:320,height:180 | -> | picture |+|
+!picture | fill | red:8 | green:16 | blue:35 |+|
+!picture | circle | x:160 | y:90 | radius:34 | red:255 | green:210 | blue:35 |+|
+!picture | text | text:"HELLO" | x:142 | y:133 | scale:2 | red:255 | green:255 | blue:255 |+|
+!picture | update |+|
 !log | "HelloView is ready" |+|
 ```
 
-`!renderer | create` adds or configures a direct scene source of the requested kind. `!canvas | create` makes a pixel buffer and selects it. Drawing changes that buffer; `!canvas | update` sends the finished image to the renderer. The engine draws into a buffer 320 pixels wide and 180 pixels high, then enlarges it to the renderer's 640-by-360-pixel output. This doubles the image's width and height; it does not add drawing detail.
+`!renderer | create` adds or configures a direct scene source of the requested kind. `!canvas | create` makes a pixel buffer and stores its reference in `picture`. Draw with `!picture` and call `!picture | update` to publish the frame. The engine draws into a buffer 320 pixels wide and 180 pixels high, then enlarges it to the renderer's 640-by-360-pixel output. This doubles the image's width and height; it does not add drawing detail.
 
 `!renderer | create` also accepts `locked:true` or `locked:false` to set the OBS scene item's lock. Omit it to keep the current lock state; locking helps when a script uses mouse drags over OBS's main preview.
 
@@ -271,14 +351,14 @@ To animate, run a frame loop. `tick` is the elapsed **seconds** since the previo
 
 ```text
 !renderer | create | name:MovingView | kind:pixel | width:640 | height:360 |+|
-!canvas | create | name:MovingView | width:320 | height:180 |+|
+!canvas | create | name:MovingView,width:320,height:180 | -> | picture |+|
 !var | number x | 0 |+|
 !label | frame |+|
-!canvas | fill | red:0 | green:0 | blue:0 |+|
-!canvas | circle | x:x | y:90 | radius:10 | red:255 | green:220 | blue:0 |+|
-!canvas | update |+|
+!picture | fill | red:0 | green:0 | blue:0 |+|
+!picture | circle | x:x | y:90 | radius:10 | red:255 | green:220 | blue:0 |+|
+!picture | update |+|
 !wait | frame |+|
-!var | x | (x + 80 * tick) % 320 |+|
+!x | = (x + 80 * tick) % 320 |+|
 !jump | frame |+|
 ```
 
@@ -287,10 +367,16 @@ To animate, run a frame loop. `tick` is the elapsed **seconds** since the previo
 - Change `width` and `height` on `!canvas | create` to change the drawing resolution.
 - Change `x` and `y` to move a shape in **buffer pixels**.
 - Change `red`, `green`, and `blue` from 0 to 255.
-- Add another `!canvas` drawing command before `update`; drawing order is command order.
-- Add `!input | key | A | left_down | left_pressed |+|` inside the loop to read input. Focus OBS's main window when testing on Windows or Linux/X11.
+- Add another `!picture` drawing command before `update` to draw on top of the earlier shapes.
+- Add `!input | key | A | -> | left |+|` inside the loop to read input. Focus OBS's main window when testing on Windows or Linux/X11.
 
 ## Language syntax
+
+Lines beginning with `--` are comments. Studio may place
+`-- @studio-object` comments before renderer declarations for the editor's
+hierarchy. Runtime placement comes from the renderer declarations and
+`!world3d | parent` commands.
+
  
 The normal statement shape is:
 
@@ -403,8 +489,13 @@ forms continue to work.
 
 | Command or action | Result assigned by `->` |
 | --- | --- |
+| `!connection`, `!websocket`, `!network`: `name:...` | A reference to an existing connection. |
+| `!sprite`, `!animation`: `create` or `name:...` | A reference to a drawing definition. |
+| `!worker`: `name:...` | A reference to an existing job. |
 | `!connection`, `!websocket`, `!network`: `addresses`, `invite`, `decode`, `send`, `receive`, `status` | The same value as `into:`: interface data, a private code string, decoded endpoint details, a send result, an event, or connection status. |
 | `!clipboard`: `copy`, `paste` | `{ok,text,error}`, as with `into:`. |
+| `!canvas`: `create`, `use` | A canvas reference. Call its variable as a command to draw into that buffer. |
+| `!world3d`: `name:...` | A reference to an existing object in the selected world. Call the variable as a command to work with that object. |
 | `!world3d`: `list`, `stats`, `get`, `bounds`, `snapshot`, `pick`, `camera`, `view`, `spotlight`, `background`, `mesh`, `instances` | The same table as `into:`. Camera, view, light and background commands can update supplied fields before returning their current values. Async meshes and instance batches return a live build-status record. |
 | `!physics`: `step` | A new physics-state table; the input state remains unchanged. Accepts `into:` or `->`. |
 | `!world3d`: `import`, `save`, `load`, `export` | An operation result with `ok` and `error`; import also includes `names` and `preloaded` (0/1). Check `ok` before using imported data. |
@@ -493,6 +584,23 @@ Use numeric literals, quoted strings, `true`/`false`, variables, and supported e
 Concatenate strings and numbers with `..`: `"SCORE "..score.." POINTS"`.
 Spaces around `..` are optional. An escaped quote inside a string remains part
 of that literal; a quoted fragment followed by `..` is an expression.
+
+Update an existing variable or table field with `=`, `+=`, `-=`, `*=`, or
+`/=`. The operator and value can share a field or use separate fields.
+
+```text
+!var | number score | 0 |+|
+!score | += 10 |+|
+!score | = | 0 |+|
+!var | player | {x:4} |+|
+!player.x | *= 2 |+|
+```
+
+The shorthand updates the value visible in the current scope and applies
+the usual `!var` type rules. Arithmetic assignments require numbers.
+Declare variables and add new fields with `!var`. Built-in commands,
+functions, widgets, references, and selected source methods keep priority.
+Use `!var` to update a variable when its name also resolves to a command.
 
 ### Tables and arrays
 
@@ -628,7 +736,7 @@ Declare global labels outside function and event-handler bodies. A jump to a lab
 | `10`, `500ms`, `1.5s`, `2mi`, `1hr` | Unqualified durations are **milliseconds**; `mi` means minutes | `!wait`, `!move`, `!fade`, `!path`, `!transition`, `!despawn`, and other duration fields that call the time parser. |
 | `tick` | Seconds since the preceding frame resume | Frame-rate-independent game movement. |
 | `!media_time` result | Milliseconds on the OBS media playhead | Music cues and hit windows. |
-| `!animation` `duration` and `time` | Seconds | Choosing sprite frames. Do not append `ms` here. |
+| `!animation` `duration` and `time` | Seconds | Choosing sprite frames. `250ms` and `0.25s` both mean a quarter second. |
 | Renderer `width`, `height` | Output source pixels, 1–8192 each | `!renderer \| create`. |
 | Canvas `width`, `height`, `x`, `y`, `radius` | Buffer pixels; buffer dimensions 1–8192, up to 16 million total pixels | `!canvas`, `!sprite`, `!animation`. The origin is at the top left; x increases rightward, y downward. |
 | OBS source `pos`, `size`, `width`, `height` | OBS scene canvas pixels | Source methods and movement commands. These can differ from buffer pixels. |
@@ -640,7 +748,7 @@ Declare global labels outside function and event-handler bodies. A jump to a lab
 | `scale` on canvas text | Whole font-pixel multiplier, 1–8 | `!canvas \| text`. |
 | `rot` | Degrees | OBS source rotation. |
 
-The duration parser recognizes `s`, `mi`, and `hr`; other/no suffixes are treated as milliseconds. It reads a nonnegative numeric portion. Use explicit units for readability. OBS's own FPS counter and a program's animation rate are different: the scene can still render at 60 FPS while a script updates its picture only a few times per second.
+Duration fields accept explicit `ms`, `s`, `mi`, and `hr` suffixes. Bare numbers keep the units listed above. Physics step durations and toast durations default to seconds. Connection timeouts and work budgets default to milliseconds. Use explicit units for readability. OBS's own FPS counter and a program's animation rate are different: the scene can still render at 60 FPS while a script updates its picture only a few times per second.
 
 `!wait` accepts either a duration or the special word `frame`:
 
@@ -671,14 +779,24 @@ per call rather than mixing positional and named arguments.
 ### Pixel canvas
 
 ```text
-!renderer | create | name:View | kind:pixel | width:640 | height:360 | scale:1 |+|
-!canvas | create | name:View | width:320 | height:180 |+|
-!canvas | fill | red:0 | green:0 | blue:0 |+|
-!canvas | rectangle | x:20 | y:20 | width:70 | height:12 | red:20 | green:80 | blue:255 |+|
-!canvas | circle | x:80 | y:80 | radius:10 | red:255 | green:220 | blue:0 |+|
-!canvas | text | text:"SCORE (score)" | x:8 | y:8 | scale:2 | red:255 | green:255 | blue:255 |+|
-!canvas | update |+|
+!renderer | create | name:View,kind:pixel,width:640,height:360 |+|
+!canvas | create | name:View,width:320,height:180 | -> | ctx |+|
+!ctx | clear |+|
+!ctx | rectangle | x:20,y:20,width:70,height:12,red:20,green:80,blue:255 |+|
+!ctx | circle | x:80,y:80,radius:10,red:255,green:220,blue:0 |+|
+!ctx | text | text:"SCORE",x:8,y:8,scale:2,red:255,green:255,blue:255 |+|
+!ctx | update |+|
 ```
+
+Add `-> | ctx` to `!canvas | create` or `!canvas | use` to store a canvas
+reference. Call the variable as a command to draw, snapshot, restore, or update
+that canvas. A reference targets its original buffer regardless of which canvas
+is selected. You can pass it to a function and call the parameter the same way.
+If you recreate the canvas, acquire a new reference.
+
+`!ctx | clear |+|` clears the drawing to transparent. Use `fill` with color
+attributes for a solid background. The same actions are available through
+`!canvas`, which uses the current canvas selection.
 
 `!canvas | update` publishes the current drawing for the next OBS render.
 The preview and projectors show the last published image until the next update.
@@ -700,6 +818,7 @@ that should remain hidden.
 | --- | --- | --- |
 | `!canvas \| create` | `name`, `width`, `height` | Create a blank pixel buffer for a direct pixel renderer. Dimensions must be whole numbers from 1 to 8192, with at most 16 million pixels total. This also selects the buffer used by the following drawing commands. |
 | `!canvas \| use` | `name` | Use a previously created buffer without clearing it. |
+| `!canvas \| clear` | None | Clear the selected buffer to transparent. With color arguments, `clear` is an alias for `fill`. |
 | `!canvas \| fill` | `red`, `green`, `blue`, optional `opacity` | Fill the selected buffer with one color. `opacity:0` makes it transparent; the default is 255. |
 | `!canvas \| rectangle` | `x`, `y`, `width`, `height`, `red`, `green`, `blue` | Draw a filled rectangle. `x,y` is its top-left corner. |
 | `!canvas \| circle` | `x`, `y`, `radius`, `red`, `green`, `blue` | Draw a filled circle centered at `x,y`. Radius is in buffer pixels and must be 0 to 2048. |
@@ -788,6 +907,27 @@ again. Both commands accept positional arguments or named attributes in any
 order, including comma-grouped attributes. Generate packed strings from an
 image or data source at build time rather than typing them manually.
 
+### Sprite and animation references
+
+Use `-> | variable` when creating a sprite or animation. For an existing
+definition, supply its `name:` followed by `-> | variable`. The reference
+draws into the currently selected canvas.
+
+```text
+!sprite | name:Dot | -> | dot |+|
+!animation | name:Flash | -> | referenced |+|
+!dot | draw | x:20,y:30 |+|
+!referenced | draw | time:elapsed,x:50,y:30 |+|
+```
+
+`referenced` is the variable name chosen after `->`. Call the animation
+through that variable by writing `!referenced`. If you store the reference
+in `flash` instead, call it with `!flash`. The same syntax works when
+`!animation | create` returns the reference directly.
+
+After replacing a definition, acquire a new reference. To draw using a name
+directly, use `!sprite | draw` or `!animation | draw`.
+
 ### Sprite animations
 
 `!animation | create` defines a timed sequence. `!animation | draw` chooses
@@ -863,7 +1003,128 @@ frame. A transparent pixel leaves the existing canvas pixel untouched.
 Referenced sprites remain available for individual `!sprite | draw` calls.
 The packed definition is decoded once at creation, not on every draw.
 
+### View blocks and object properties
+
+`!view` creates or selects a 3D world. Inside its body, constructors and selected
+properties use short commands. Existing `!world3d` commands remain supported.
+
+```text
+!view | create | name:World,width:960,height:540 | -> | world | {
+    !background | "#142030" |+|
+    !camera | { !y | 2 |+| !z | 4 |+| !pitch | -12 |+| } |+|
+
+    !light | name:Sun,type:directional,pitch:-50 | {
+        !color | "#FFE6BF" |+|
+        !intensity | 0.8 |+|
+        !cast_shadows | true |+|
+    } |+|
+
+    !box | name:Crate,x:1,z:-5 | -> | crate | {
+        !position | { !y | 0.5 |+| } |+|
+        !material | {
+            !color | "#55C8E8" |+|
+            !roughness | 0.6 |+|
+        } |+|
+    } |+|
+
+    !#Crate | {
+        !x | ++ |+|
+        !y | += 0.5 |+|
+        !yaw | += | 15 |+|
+        !name | "SupplyCrate" |+|
+    } |+|
+} |+|
+
+!crate | x:3,y:1 |+|
+!crate | get | -> | crate_info |+|
+!world | camera | z:6 |+|
+```
+
+`!view { ... } |+|` uses the currently selected world. To select a named world,
+write `!view | name:"World" | { ... } |+|` or `!view | use | name:"World" |+|`.
+Creation and explicit `use` select the default world. Commands inside a block
+keep the world identified by that block, including inside inline `!if` and
+`!for` bodies. Function bodies can declare their own view blocks.
+
+| Command inside a view | Purpose and creation fields |
+| --- | --- |
+| `!box` | Box; `name` and optional transform/material fields. |
+| `!mesh` | Custom mesh; `name`, `vertices`, `triangles`; optional UVs, textures, normal maps and material fields. |
+| `!model` | OBJ, glTF or GLB import; `name`, `path`; optional transform/material fields. |
+| `!sphere` | Generated mesh; optional `radius`, `segments` (default 24), `rings` (default 12). |
+| `!cylinder` | Capped mesh; optional `radius`, `height`, `segments` (default 24). |
+| `!plane` | Horizontal mesh; optional `width`, `depth`. |
+| `!light` / `!spotlight` | Named light; `type:directional`, `point` or `spot`; position, angles, color, intensity, range and shadow options. New lights are enabled by default. |
+| `!camera` | Configure the world's active camera: position, yaw/pitch/roll, FOV and near/far planes. |
+| `!camera_view` | Named camera-view texture; `name`, camera fields and optional resolution/clipping fields. |
+| `!particles` | GPU emitter; `name`, count, lifetime, size, spread, velocity, gravity, loop and transform/color fields. |
+| `!instances` | Repeated mesh placements; `name`, `mesh`, `transforms`, optional `async`. |
+| `!navmesh` | Navigation surface; `name`, `surfaces`, optional `slope`. |
+| `!agent` | Navigation controller for an existing object; `name`, `mesh`, `goal`, optional speed/radius/avoidance fields. |
+| `!background`, `!environment`, `!blur` | Configure world appearance. These do not create an object. |
+
+Supply required creation fields in the constructor header. `!model` preserves
+imported animation clips. For example:
+
+```text
+!view {
+    !model | name:Actor,path:"models/actor.glb" | -> | actor | {
+        !animation | {
+            !clip | "Walk" |+|
+            !mode | "play" |+|
+            !loop | true |+|
+            !speed | 1.2 |+|
+        } |+|
+    } |+|
+} |+|
+!actor | animate | mode:pause |+|
+!actor | parts | -> | part_names |+|
+```
+
+`!#Crate` selects the literal resource name `Crate`. It never resolves a variable
+with that name. For an ambiguous name shared by an object and a light, specify
+`!#Crate | kind:object | { ... } |+|` or `kind:light`. Other selection kinds are
+`model`, `camera_view`, `navmesh`, and `agent`.
+Use `-> | variable` to retain a reference. Within a view, `!actor | { ... } |+|`
+opens an existing view reference. Inside a model block,
+`!part | name:"exact_imported_part_name" | { ... } |+|` selects a member; use
+`parts` to obtain its exact name. Model transforms update their imported parts.
+
+Selected properties accept `!x | 3`, `!x | = 3`, `!x | += 2`,
+`!x | += | 2`, `!x | ++` and `!x | --`, each followed by `|+|`.
+Values may be variables or expressions. `color` accepts quoted `#RRGGBB` or a
+string variable. Boolean flags accept `true`/`false` or `1`/`0`.
+`position`, `rotation`, `dimensions`, `material` and `animation` group related
+`!property | value` entries. `scale` on a selected object sets its three dimension
+multipliers together; `width`, `height`, and `depth` set them independently.
+Import-header `scale` retains the importer's existing size behavior.
+
+References support attributes, scalar properties and applicable actions such as
+`get`, `pose`, `bounds`, `animate`, `parent`, `unparent`, `duplicate`, and `delete`.
+For example, `!crate | duplicate | as:"Copy" | -> | copy |+|` returns an independent
+object reference. `!sparks | stop |+|` and `!sparks | start |+|` control an emitter.
+Changing emitter generation settings restarts that emitter. `!name` renames an
+individual object while its view references remain valid; imported model groups
+retain their part names. Deleting/recreating a resource or replacing its world
+expires its old references rather than redirecting them to the replacement.
+
+All existing world actions also have a compact spelling outside blocks:
+`!view | box | name:Cube |+|`, `!view | model | name:Actor,path:"actor.glb" |+|`,
+and `!view | get | name:Cube | -> | info |+|`. Their fields follow the `!world3d`
+reference below; `model` means `import`, and `camera_view` means `world3d view`.
+Asynchronous meshes/instances use this form without a constructor body. Select
+them after their build status reports publication. Creation arrows in block
+constructors return references; ordinary action arrows return their action's
+data or build status.
+
+Run [the view-blocks example](examples/view-blocks/main.txt) to try primitives,
+lights, a camera-view texture, an imported animation, references and input.
+
 ### Real 3D renderer
+
+GLB imports require a binary glTF 2.0 container; renaming script/JSON/download
+text to `.glb` does not convert it into a model. Use `.gltf` for JSON glTF
+documents. Invalid GLB signatures report a model-header error before parsing.
 
 The `3d` renderer draws GPU triangles with a perspective camera and a depth buffer. Boxes and custom meshes can rotate in all three axes and correctly cover objects behind them. Create it with `!renderer | create | kind:3d`; no separate shader definition is needed.
 
@@ -884,7 +1145,7 @@ If you delete the selected 3D renderer source in OBS while its program is runnin
 | `use` | `name` | Select an existing 3D renderer when a program has more than one. `!world3d \| use \| World \|+\|` also works. |
 | `camera` | Optional `x`, `y`, `z`, `yaw`, `pitch`, `roll`, `fov`, `near`, `far`, `into` | Move/turn/bank the camera and set its perspective. Defaults: position and angles 0, `fov:70`, `near:0.1`, `far:1000`. `near` must be less than `far`. `into:camera_info` copies the current camera fields. |
 | `view` | Required `name`; optional camera fields, `width`, `height`, `enabled`, `offcenter`, `left`, `right`, `top`, `bottom`, `clip_enabled`, `clip_x`, `clip_y`, `clip_z`, `clip_d`, `delete`, `into` | Define or update a camera that renders the selected world into a live mesh texture. Supports an asymmetric frustum and one world-space clipping plane. See camera-view textures below. |
-| `spotlight` | Optional `enabled`, `x`, `y`, `z`, `yaw`, `pitch`, `angle`, `range`, `intensity`, `ambient`, `red`, `green`, `blue`, `into` | Set one 3D cone light per renderer. `enabled:1` turns it on; position and angles aim it in world space. `angle` is the full cone width in degrees, `range` is world units, and `ambient` keeps unlit areas visible. `into:light_info` copies its fields. |
+| `light`, `spotlight` | Optional `type`, `enabled`, `x`, `y`, `z`, `yaw`, `pitch`, `angle`, `range`, `intensity`, `ambient`, `red`, `green`, `blue`, `into` | Configure the renderer's light. Use `type:spot` for a cone, `type:point` for light from a point, and `type:directional` for parallel light across the scene. `angle` is the full cone width in degrees, `range` is world units, and `ambient` keeps unlit areas visible. `into:light_info` copies its fields. |
 | `blur` | `amount` from `0` to `8` | Blur this renderer's final image by the given pixel radius. `amount:0` turns it off. The effect is built into the Lua engine and is useful behind menus or pause screens. |
 | `background` | Optional `red`, `green`, `blue`, `into` | Set the clear color. Defaults: `8,12,26`. `into:background_info` copies its fields. |
 | `box` | Required `name`; optional `x`, `y`, `z`, `width`, `height`, `depth`, `yaw`, `pitch`, `roll`, `red`, `green`, `blue`, `visible` | Create or update a solid box. Defaults: `x:0,y:0,z:-4`, size `1,1,1`, angles `0`, color `255,190,70`, visible. |
@@ -893,10 +1154,11 @@ If you delete the selected 3D renderer source in OBS while its program is runnin
 | `mesh` | Required `name`, `vertices`, `triangles` when creating or replacing geometry; optional `uvs`, `texture`, `image`, `mime`, `view`, `unlit`, `async`, `into`, and box transform/color fields | Create a custom triangle mesh, optionally textured. `view` binds a live camera-view texture. `async:true` prepares geometry across ticks and uploads it in packets. Default `async:false` retains the synchronous behavior. Async calls require both geometry fields. |
 | `instances` | Required `name`, `mesh`, `transforms`; optional `async`, `into` | Create or replace one batched mesh from repeated placements of an existing mesh's local geometry. Defaults to `async:true`. See the batching example below. |
 | `cancel` | `name` | Cancel an unfinished mesh/batch build or upload and keep the previous complete object. Does nothing if no build is pending. Mesh edit transactions use `edit` with `mode:cancel` instead. |
-| `import` | `path`, `name`; optional `x`, `y`, `z`, `scale`, `into` | Import an OBJ, glTF 2.0 (`.gltf`), or binary glTF (`.glb`) model. glTF animation clips are retained. Multiple material groups or mesh primitives become `name_1`, `name_2`, etc. `into:result` supplies `result.ok`, `result.error`, `result.names`, and `result.preloaded` (0/1; see [model preloading](#model-preloading)). Import validates all parts before changing the world. |
-| `animate` | `name`; optional `mode`, `clip`, `time`, `loop`, `speed`, `into` | Control clips of an imported glTF/GLB model. `mode:play` starts or restarts, `resume` continues after pause, `pause` holds the pose, `stop` restores the original pose, and `seek` sets a time in seconds. `list \| into:clips` returns clip names; `status \| into:state` returns clip, time, playing, loop, speed, pose_time, and pending. |
+| `import` | `path`, `name`; optional `x`, `y`, `z`, `scale`, `yaw`, `pitch`, `roll`, `red`, `green`, `blue`, `into` | Import an OBJ, glTF 2.0 (`.gltf`), or binary glTF (`.glb`) model. Rotation and supplied color channels apply to each imported part. Omitted channels use the asset's colors. glTF animation clips are retained. Multiple material groups or mesh primitives become `name_1`, `name_2`, etc. `into:result` supplies `result.ok`, `result.error`, `result.names`, and `result.preloaded` (0/1; see [model preloading](#model-preloading)). Import validates all parts before changing the world. |
+| `animate` | `name`; optional `mode`, `clip`, `time`, `loop`, `speed`, `blend`, `to`, `weight`, `phase`, `into` | Control clips of an imported glTF/GLB model. `mode:play` starts or restarts, `resume` continues after pause, `pause` holds the pose, `stop` restores the original pose, `seek` sets a time in seconds, and `mix` blends two sampled poses. `list \| into:clips` returns clip names; `status \| into:state` returns clip, time, playing, loop, speed, pose_time, and pending. |
 | `list` | `into` | Put the selected world's object names into a 1-based table. |
 | `stats` | `into` or `->` | Copy statistics from the last completed render: `backend`, `instance_draws`, `instanced_objects`, `native_available`, `view_count`, and `view_ms`. See native instancing and camera-view textures below. |
+| `name:... \| -> \| variable` | Object name and destination | Get a reference to an existing object. |
 | `get` | `name`, `into` | Copy an object's kind, transform, color, and (for meshes) `vertices` and `triangles` into a table. Mesh triangles are 1-based triples. |
 | `bounds` | `name`, `into` | Project a visible object's vertices into renderer pixels, returning `found`, `x`, `y`, `width`, and `height` for selection outlines. Hidden or offscreen objects return `found:0`. |
 | `snapshot`, `restore` | `into` for snapshot; `from` for restore | Copy a complete world into a table, then restore it. The current renderer dimensions are kept. |
@@ -910,7 +1172,90 @@ If you delete the selected 3D renderer source in OBS while its program is runnin
 | `remove` | `name` | Remove one box or mesh from the selected world. |
 | `clear` | None | Remove all objects; keep the camera, spotlight, and background. |
 
-For example, `!world3d | spotlight | enabled:1 | x:0,y:4,z:0 | pitch:-40 | angle:60,range:20,intensity:2,ambient:0.3 |+|` shines a cone into the scene. The GPU calculates it on visible pixels. It does not cast shadows or provide physically based material response. Saved models and exported scripts retain the light settings.
+For example, `!world3d | spotlight | enabled:1 | x:0,y:4,z:0 | pitch:-40 | angle:60,range:20,intensity:2,ambient:0.3 |+|` shines a cone into the scene. Omitting `name` edits the renderer's primary light. Add named lights to illuminate the same scene from multiple directions or positions. Use the same name to edit a light and `enabled:0` to disable it. Names are scoped to the current renderer. Saved models and exported scripts retain them.
+
+`!world3d | light | type:point,enabled:1,x:3,y:4,z:-8,range:15,ambient:0.35 | -> | light_info |+|`
+sets a point light. A point light uses position and range to calculate falloff.
+
+`!world3d | light | type:directional,enabled:1,yaw:25,pitch:-55,intensity:0.8,ambient:0.25 |+|`
+lights faces from the same direction across the scene. Set `yaw` and `pitch`
+in degrees to point the light rays. Directional lights have uniform strength
+with distance.
+
+### Shadows and materials
+
+Use `shadow:1` on a directional, point, or spot light. Point and spot
+shadows check casters between the surface and the light. Set `cast_shadow:1` on a box, mesh,
+or imported model to cast onto lit surfaces. Meshes cast from their
+triangles, including their current animated pose. `softness` controls the
+light's angular spread from 0 to 45 degrees. The default `0` gives a hard
+edge. Shadow cost grows with the number of caster triangles and samples.
+
+Enable the metallic-roughness material on a box, mesh, or import using
+`pbr:1`. `metallic` and `roughness` range from 0 to 1. Roughness controls
+the spread of the reflected highlight. `emission` adds light in the
+base-color tint. It defaults to 0 and accepts nonnegative values.
+Use `!world3d | set` to change these properties or `pbr:0` to switch to
+ordinary shading. With an opt-in glTF import, omitted `metallic` and
+`roughness` values come from the material's scalar factors.
+
+```text
+!world3d | light | name:Sun,type:directional,enabled:1,shadow:1,softness:3,yaw:35,pitch:-50 |+|
+!world3d | light | name:Lantern,type:point,enabled:1,x:2,y:3,z:-5,range:12,intensity:1.2,ambient:0 |+|
+!world3d | box | name:Crate,z:-5,cast_shadow:1 |+|
+!world3d | set | name:Crate,pbr:1,metallic:0.35,roughness:0.28,emission:0.03 |+|
+```
+
+Set `normal:"images/stone-normal.png"` on a mesh with UVs to use a
+tangent-space normal map under the scene light. Use `normal_scale` to
+adjust its strength, with `1` as the default and `0` to turn it off.
+`normal_image` accepts a base64 PNG or JPEG with an optional `normal_mime`
+of `"image/png"` (default) or `"image/jpeg"`. glTF imports use normal
+textures that reference `TEXCOORD_0`, with `normal_scale` available as an
+import override.
+
+```text
+!world3d | mesh | name:Wall,normal:"images/stone-normal.png",normal_scale:0.7 |+|
+```
+
+This example assigns a map to an existing mesh named `Wall` with UVs.
+
+Use `opacity` on `box`, `mesh`, `import`, or `set` to enable alpha blending.
+`0` hides the surface, and `1` preserves the texture's original alpha.
+glTF imports support `OPAQUE`, `MASK` with `alphaCutoff`, and `BLEND`.
+`MASK` discards pixels below the cutoff and draws the rest as opaque.
+OBJ materials with `d` set opacity on import. Blended objects draw
+back to front using their transformed mesh bounds centers and do not
+cast solid shadows. Intersecting transparent meshes can still show sorting
+artifacts.
+
+On glTF imports, `pbr:1` uses the blue channel for metallic and the green
+channel for roughness, multiplied by the material factors. The occlusion
+map's red channel modulates ambient light. Emissive textures, color factors,
+and `KHR_materials_emissive_strength` work with or without `pbr:1`.
+These maps use `TEXCOORD_0`. The `.im3model` format preserves the new
+material data. Keep the original glTF or GLB when recreating it from source.
+
+Use `environment` for a sky and ground color that shade upward- and
+downward-facing surfaces. Color channels are 0–255 and `intensity` is 0–1.
+
+```text
+!world3d | set | name:"Glass",opacity:0.45 |+|
+!world3d | environment | intensity:0.6,sky_red:130,sky_green:180,sky_blue:255 |
+    ground_red:98,ground_green:72,ground_blue:47 |+|
+```
+
+Assign an equirectangular image to `texture:` for image-based reflections.
+`reflectivity` ranges from 0 to 1 and defaults to 1. `rotation` turns the
+image around the world Y axis in degrees. Metallic materials reflect more of
+the image, and roughness broadens the reflection. The image does not replace
+the background color. PNG and JPEG panoramas work in OBS and standalone play.
+
+```text
+!world3d | environment | texture:"images/studio-panorama.jpg",reflectivity:.75,rotation:45 |+|
+!world3d | set | name:"Metal",pbr:1,metallic:.9,roughness:.25 |+|
+!world3d | environment | clear_texture:true |+|
+```
 
 To move an animated import, use its import name in `set`; use an individual
 returned mesh name to change just that part. Group updates assign the same
@@ -958,6 +1303,108 @@ pass the returned table fields directly to `vertices`, `triangles`, and `uvs`.
 Mesh validation and drawing stay on the main/graphics side. The synchronous
 form completes geometry validation inside one command; use `async:true` to
 spread validation, copying, and vertex packing across OBS ticks.
+
+### Navigation meshes
+
+Build a navigation mesh from the upward-facing triangles of named meshes
+or the top faces of boxes. `slope` is the maximum walkable angle in degrees
+and defaults to `45`. Adjacent triangles must share the two ends of an edge.
+To route around obstacles, use surfaces that exclude their footprints.
+
+```text
+!world3d | navmesh | name:Walkable | surfaces:["Floor","Ramp"] | slope:40 |+|
+!world3d | navigate | name:Walkable | start:{x:0,y:0,z:-4} |
+    goal:{x:6,y:2,z:-4} | -> | waypoints |+|
+!world3d | navmesh | name:Walkable,delete:true |+|
+```
+
+The result is a 1-based list of `{x,y,z}` waypoints in world space.
+Points are projected vertically onto the closest walkable surface. An
+empty list means either endpoint is outside the surface or no route joins
+them. Rebuild after moving or replacing the source geometry. Navigation
+meshes are rebuilt by script at runtime.
+
+Use `steer` to compute a horizontal avoidance velocity toward the next
+waypoint. Give each agent a world-space position and optional `radius`.
+Neighbors can include `vx` and `vz` so the query can anticipate moving
+obstacles. `speed` is the maximum speed and `horizon` is the time in
+seconds to look ahead. Apply the returned `x` and `z` as velocities.
+`avoiding` is `1` when a nearby object influenced the result.
+
+```text
+!world3d | steer | agent:player | target:waypoint | neighbors:nearby |
+    speed:4,horizon:0.6 | -> | velocity |+|
+```
+
+Steering can be used with navmesh routes. Physics still resolves actual
+contacts and the caller controls how to select neighbors and apply movement.
+
+Use `agent` to let the engine control an object's movement. Set its navmesh
+and goal, then call `agents` once per frame with elapsed seconds. Agents keep
+their feet on the selected surfaces, avoid one another, and replan when the
+goal or the walkable geometry changes. Set `radius` for horizontal clearance
+and `offset` for the height of the object's origin above its feet, both in
+world units. `speed` is world units per second. An optional `names:` array on
+`agents` advances just those objects. Give each agent one position controller
+when using navigation with physics.
+
+```text
+!world3d | agent | name:Guard,mesh:Walkable,speed:3,radius:.4,offset:.5 |
+    goal:{x:6,y:0,z:-4} |+|
+!world3d | agents | seconds:tick |+|
+!world3d | agent | name:Guard,mode:status | -> | progress |+|
+!world3d | agent | name:Guard,mode:stop |+|
+```
+
+Use the `agents` line in the frame update. Set a new `goal` with another
+`agent` call. `mode:remove` unregisters the agent. A status record contains
+`state`, `waypoint`, and `plans`. States include `planning`, `waiting`,
+`moving`, `blocked`, `arrived`, and `stopped`.
+
+### GPU particles
+
+Create a 3D emitter with `!world3d | particles`. Creation starts playback.
+Use `mode:start` to restart it and `mode:stop` to hide its particles and
+stop advancing it. Use `!world3d | set` to move the emitter or `remove`
+to release it.
+
+```text
+!world3d | particles | name:Sparks,x:0,y:1,z:-6 | count:128,lifetime:1.4 |
+    size:0.12,velocity:4,spread:3,gravity:-9.8 | red:255,green:180,blue:70,loop:1 |+|
+!world3d | particles | name:Sparks,mode:stop |+|
+```
+
+`lifetime` is seconds and `size` is the starting world-space scale.
+`velocity` is upward speed, `spread` sets horizontal speed, and `gravity`
+is vertical acceleration. `loop` defaults to `0` for a one-shot burst.
+Particles start at staggered times and shrink over their lifetime. The
+GPU advances their motion, while `set` or a parent transform moves the
+emitter as a whole.
+
+### 3D object references
+
+After creating an object, look it up once and use the result variable as a
+command. For example, with a box named `Piece` in the selected world:
+
+```text
+!world3d | name:Piece | -> | piece |+|
+!piece | x:4,y:2,yaw:45 |+|
+!piece | get | -> | pose |+|
+!piece | bounds | -> | screen_bounds |+|
+!piece | remove |+|
+```
+
+Attribute updates use the same fields as `!world3d | set`. You can also write
+`!piece | set | x:4 |+|`. A reference targets one object in its original
+world, even after you select another renderer, and can be passed to a function.
+For an imported model with multiple parts, look up an individual part by name.
+Acquire a fresh reference after renaming, removing, or replacing the object.
+Use `!world3d | update` to apply several transforms together.
+
+`!world3d | pose | name:Piece | -> | transform |+|` retrieves only the
+transform and color fields, without copying mesh data. Check
+`transform.exists` before using the pose. Imported group names return
+the first surviving part's pose.
 
 ### Incremental meshes and camera roll
 
@@ -1170,14 +1617,14 @@ Replace model paths below with your own OBJ, glTF, or GLB assets.
 
 OBJ imports positions and polygon faces, including negative indices and UV seams; an adjacent `.mtl` supplies `Kd` colors and `map_Kd` diffuse textures. glTF/GLB imports the selected scene's nodes, transforms, triangle primitives, base color factors, and base color textures (external or embedded PNG/JPEG). Referenced `.bin` and image files are resolved beside the model; binary GLB and data URIs can keep assets in one file. Each imported glTF mesh instance or OBJ material group gets a GPU buffer. There is no preset vertex/triangle split or model file size, accessor count, or imported part-count cap. Import time, available memory, and graphics hardware determine what a machine can handle. Unsupported required glTF extensions and nontriangle primitives report errors.
 
-glTF clips can animate node translation, rotation, scale, skeletal joints, and position morph targets. `STEP`, `LINEAR` (quaternion rotation uses spherical interpolation), and `CUBICSPLINE` keyframes are supported. Skinned primitives need `JOINTS_0` and `WEIGHTS_0`; up to four weights per vertex are used. Geometry is deformed on the CPU and its GPU buffer is refreshed for each new pose. Large animated models can therefore lower FPS. The renderer has simple face shading and an optional spotlight; normal/tangent morphs, normal maps, material animation, and full physically based shading are not displayed. Sparse accessors and required glTF extensions are rejected.
+glTF clips can animate node translation, rotation, scale, skeletal joints, and position morph targets. `STEP`, `LINEAR` (quaternion rotation uses spherical interpolation), and `CUBICSPLINE` keyframes are supported. Skinned primitives need `JOINTS_0` and `WEIGHTS_0`; up to four weights per vertex are used. Geometry is deformed on the CPU and its GPU buffer is refreshed for each new pose. Large animated models can therefore lower FPS. With the optional scene light, material settings can include scalar roughness, metallic and emission as well as base color and normal textures. Sparse accessors and required glTF extensions are rejected.
 
 ```text
 !world3d | import | path:"models/actor.glb" | name:Actor | z:-5 |+|
 !world3d | animate | name:Actor | mode:list | into:clips |+|
 !world3d | animate | name:Actor | clip:Wave | mode:play | loop:true | speed:1 |+|
 !world3d | animate | name:Actor | mode:pause |+|
-!world3d | animate | name:Actor | mode:seek | time:0.5 |+|
+!world3d | animate | name:Actor | mode:seek | time:500ms |+|
 !world3d | animate | name:Actor | mode:resume |+|
 !world3d | animate | name:Actor | mode:stop |+|
 ```
@@ -1186,6 +1633,21 @@ The `name` in `animate` is the **import name**, even when that import created se
 
 `loop` accepts `true`/`false`, `1`/`0`, or a variable/expression resolving to one
 of those values. For example, `loop:repeat_clip` can use a boolean variable.
+Set `blend:250ms` on `mode:play` to blend from the last displayed pose to the
+new clip over 250 milliseconds. Use `mode:status` to read `blending`, which is
+`1` during the transition and `0` after it finishes.
+
+Use `mode:mix` to sample two clips at the same normalized phase and hold their
+combined pose. `phase:0.5` samples each clip halfway through its own duration.
+`weight:0` gives `clip`, `weight:1` gives `to`, and values between 0 and 1
+interpolate translation, rotation, scale, and morph weights. The default
+phase is 0 and the default weight is 0.5. Advance phase from your frame loop
+to drive the blend over time.
+
+```text
+!world3d | animate | name:Actor,mode:mix,clip:"Walk",to:"Run",weight:0.4,phase:0.25 |+|
+```
+
 `mode:seek` applies a pose immediately and keeps the previous playing/paused
 state. To drive clips with a script-owned clock, pause first, then seek each
 frame using `time:clip_seconds`. Automatic playback reserves up to one quarter
@@ -1224,7 +1686,7 @@ Object names accept variables directly (`name:selected_part`), including table p
 !world3d | export | path:"C:/Models/my-car.txt" |+|
 ```
 
-The script chooses each path; there is no fixed model file. A string variable also works as `path`. Relative paths use the selected main program's folder in File mode, or the engine Lua file's folder in Text/Input mode. `save` and `export` overwrite the chosen file. `load` checks the file before replacing the current world and keeps the renderer's current dimensions. Exported script names that contain punctuation or spaces are assigned safe aliases such as `ExportPart1`; `save` preserves the exact names. The engine's model format is distinct from OBJ and glTF. It preserves imported UVs and embedded images; an external texture path still needs its image file.
+The script chooses each path. A string variable also works as `path`. Relative paths use the selected main program's folder in File mode, or the engine Lua file's folder in Text/Input mode. `save` and `export` overwrite the chosen file. `load` checks the file before replacing the current world and keeps the renderer's current dimensions. Exported script names that contain punctuation or spaces are assigned safe aliases such as `ExportPart1`; `save` preserves the exact names. The engine's model format preserves imported UVs and embedded images. External images must travel with the model. Relative image paths stored inside an `.im3model` resolve from that model file's directory.
 
 3D positions and box sizes use **world units**. At zero camera rotation, x points right, y points up, and objects with negative z are in front of the camera. Angles and `fov` use degrees; colors use channel values from 0 to 255. `fov` must be 1–179 degrees, `near` must be positive and smaller than `far`, and dimensions must be positive. Coordinates, sizes, import scale, and clipping distances have no arbitrary ±1,000,000/10,000 caps; finite numbers and meaningful validation still apply. The GPU uses 32-bit floating point, so very large coordinates lose precision; a floating render origin is useful for large worlds. Named fields can be reordered and grouped with commas, as with canvas commands. Multiple worlds have independent cameras and objects. The renderer supports opaque colored or diffuse-textured triangles with simple face shading and uses OBS's graphics API.
 
@@ -1237,11 +1699,45 @@ The script chooses each path; there is no fixed model file. A string variable al
 
 The programmer explicitly chooses a `.effect` file with `!shader | select`. Paths can be absolute or relative to the selected main program in File mode (the engine Lua file in Text/Input mode). The texture is optional. Shader programs are external assets by choice; the pixel renderer and canvas do not need them. **These two commands alone do not display a shader:** the shader render callback also needs a world record (and any changing uniforms/overlay) supplied through an optional module. There is no core `!shader | uniform` command.
 
+### World3D parenting
+
+`parent` links existing objects in the current renderer and keeps their
+current world-space poses. `unparent` removes the link and keeps the pose.
+
+```text
+!world3d | parent | name:Child,parent:Root |+|
+!world3d | set | name:Root,x:4,yaw:30 |+|
+!world3d | unparent | name:Child |+|
+```
+
+- Move, rotate, or resize the parent with `set` or `update` to transform
+  its descendants. World3D pose fields remain world-space values. Within one
+  `update`, an explicitly supplied child pose field takes precedence over
+  the inherited value for that field.
+- A hidden parent hides its descendants without changing their own
+  `visible` fields. Visibility affects rendering and picking. It does
+  not remove physics bodies.
+- A multipart import name represents all its parts when used as a child or
+  when passed to `set` or `update`. When used as a parent, the first
+  part is its anchor. You can also address an individual part by its name.
+- Cycle checks reject links before changing the graph. If a parent update
+  would shear a descendant, the update fails before applying its values.
+  Use uniform scaling for groups with differently rotated children.
+- Renaming a runtime object preserves its links. Removing one detaches its
+  direct children and preserves their world poses. Snapshots, model
+  save/load, and script export retain concrete parent links. Hierarchical
+  model files require a version of the engine that understands parent rows.
+- Physics steps return independent world poses. If a collider should move
+  with a driven parent, update the physics body as well as its renderer
+  pose. Renderer links alone do not move a static collider in the solver.
+
+For a rotating parent and two descendants, run
+`examples/world3d-parenting.txt`.
+
 ## 3D physics
 
-`!physics` calculates collisions and rigid-body motion from ordinary copied
-tables. It does not create renderer objects, change OBS sources, or add game
-rules. Supported shapes are oriented boxes and spheres.
+`!physics` calculates collisions and rigid-body motion from copied tables.
+It supports oriented boxes, spheres, capsules, and compounds of those shapes.
 
 ```text
 !var | state | {
@@ -1274,6 +1770,7 @@ torques are newton-metres. There is no fixed body-count capacity guarantee.
 | `joints` | Dense list of constraints; defaults to `[]`. |
 | `gravity` | Vertical acceleration on dynamic bodies; default `-9.81`. |
 | `ground` | Height of an infinite horizontal collision plane; default `0`. |
+| `terrains` | Optional list of axis-aligned heightfields. Set `columns`, `rows`, and a flat row-major `heights` list. Optional `x`, `y`, `z` set the origin. `dx`, `dz` set the grid spacing, and `scale` scales the heights. Each defaults to `1`. |
 | `ground_friction`, `ground_bounce` | Ground material; defaults `0.75`, `0.08`. Friction is nonnegative; bounce is from `0` to `1`. |
 | `substep` | Maximum integration step in seconds; default `1/120`. Must be positive. The requested duration is divided into equal steps no longer than this value. |
 | `iterations` | Positive whole number of contact/constraint solver passes per substep; default `10`. More passes cost more work. |
@@ -1286,11 +1783,16 @@ torques are newton-metres. There is no fixed body-count capacity guarantee.
 | --- | --- |
 | `id` | Unique positive whole number. Defaults to the body's initial list index; explicit stable IDs are preferable when adding/removing bodies. |
 | `name` | Optional renderer-object name used in the returned `poses`. Does not create or look up an OBS object. |
-| `shape` | `"box"` (default) or `"sphere"`. |
+| `shape` | `"box"` (default), `"sphere"`, `"capsule"`, or `"compound"`. |
 | `x`, `y`, `z` | World-space **centre**, default `0,0,0`. |
 | `width`, `height`, `depth` | Positive box dimensions, default `1,1,1`. For spheres, these are returned as the diameter. |
-| `radius` | Positive sphere radius; default `0.5`. |
+| `radius` | Positive sphere or capsule radius. Defaults to `0.5`. Capsule `height` includes both end caps and must be at least twice the radius. |
+| `colliders` | Nonempty list for a compound body. Each part has a `shape`, local `x/y/z`, local `pitch/yaw/roll`, and dimensions or radius. All parts share the body's mass and collision filtering. |
+| `offset_x`, `offset_y`, `offset_z` | Offset of the collider in the body's local axes. Defaults to zero. |
+| `layer`, `mask` | Layer number from `1` to `32` and a 32-bit bitmask of accepted layers. Bit `0` selects layer `1`. Defaults to layer `1` with every layer accepted. Both bodies must accept the other's layer. |
+| `trigger` | `1` reports overlaps without contact forces. Default `0`. |
 | `mass` | Positive mass for a dynamic body; `0` creates a static body. Default `1`. |
+| `kinematic` | `1` applies the body's velocity and angular velocity without gravity or collision impulses. The body can push dynamic bodies. Default `0`. |
 | `vx`, `vy`, `vz` | World-space linear velocity in length units per second; default `0`. |
 | `wx`, `wy`, `wz` | World-space angular velocity in **radians per second**; default `0`. |
 | `qx`, `qy`, `qz`, `qw` | Unit orientation quaternion. Nonzero quaternions are normalized. If `qw` is absent, the initial orientation comes from `pitch`, `yaw`, `roll`, in **degrees**, using the renderer's rotation order. |
@@ -1305,6 +1807,15 @@ torques are newton-metres. There is no fixed body-count capacity guarantee.
 Additional copied data fields are retained, allowing scripts to attach their
 own material, lifespan, or gameplay metadata. These fields do not acquire any
 built-in behavior. Removing a body also requires removing its joint records.
+
+Use `watch_contacts:1` in the state for collision events. Triggers enable overlap
+reporting automatically. `events` contains `a` and `b` body IDs, `kind`
+(`"collision"` or `"trigger"`), `phase` (`"enter"` or `"exit"`), and the `substep`
+within the call. Pass the returned state to the next step to carry active
+`overlaps` forward. Ground uses body ID `0` and accepts `ground_layer` and
+`ground_mask` in the state. Swept checks use a moving sphere as the source.
+Other moving shapes use substeps. Compound bodies use a box inertia estimate
+based on the enclosing dimensions and test collisions against each part.
 
 ### Joint records
 
@@ -1513,6 +2024,10 @@ removing/clearing its controls leaves no registered global commands behind.
 
 ### Surfaces, frames, and tabs
 
+Create each named UI canvas once, before a repeating frame loop. A second
+`!ui | create` for that canvas in the same execution is an error. Use widget
+commands to update its content, or `!ui | use` to select an existing canvas.
+
 `!ui | create` adds/configures a locked pixel renderer named `name` (default
 `UI`). Its output fills the scene dimensions captured by the program's `screen`
 record. `width` and `height` specify the UI drawing resolution and default to
@@ -1675,7 +2190,7 @@ appearance properties in the table above. Control names and words such as
 | `number` | A numeric field with `min`, `max`, `step`, and `value`. Click minus/plus or use arrow keys to step. Type a value and press Enter to commit it. Escape discards the draft. |
 | `progress` | A read-only bar with `min`, `max`, and `value`. Update it with a named command or `bind:`. |
 | `keybind` | A single-key picker with optional `text` and initial `value`, such as `value:"SPACE"`. Activate it and press a key. Escape cancels. A successful pick emits `submit` with `event.key`. Use the event to update a named input action. |
-| `image`, `icon` | Display a packed sprite created with `!sprite | create`. Use `sprite:SpriteName`. It fits inside the widget and preserves its aspect ratio and transparent pixels. |
+| `image`, `icon` | Display a PNG/JPEG using `file:"assets/image.png"` or an existing packed sprite using `sprite:SpriteName`. Standard images support partial alpha, tint, filtering, scaling and slice borders. Packed sprites retain their aspect-fit display. |
 | `modal` | A root-level frame that starts hidden. `open` displays it over the UI and limits widget input to that dialog. `close` or Escape dismisses it. A program can read `!ui | state` to gate its own gameplay input. |
 | `toast` | A temporary message with `text` and `duration` in seconds (default 2.5). It starts hidden. `show` or `open` starts the timer. Showing it again restarts the timer. |
 | `separator` | A horizontal divider colored by `border_color`. |
@@ -1705,6 +2220,38 @@ and key input on other platforms.
     !log | ("Selected "..event.text) |+|
 } |+|
 ```
+
+### Full-color UI images
+
+```text
+!ui | create | name:HUD,width:960,height:540 |+|
+!ui | image | logo | file:"assets/logo.png",x:24,y:24,width:280,height:160,display:fit,filter:bilinear,tint:"#ffffff",opacity:1 |+|
+!logo | reload |+|
+```
+
+Standard images currently use the Windows PNG/JPEG decoder in OBS and
+standalone. `file:` accepts a quoted path or string variable relative to the
+program's asset base. A nonempty file takes precedence over `sprite:`;
+assigning a new `sprite:` clears the current file selection.
+
+| Attribute | Values | Behavior |
+| --- | --- | --- |
+| `display` | `fit`, `fill`, `stretch`, `original` | Fit (default) centers with preserved aspect ratio; Fill crops to the widget; Stretch fills both axes; Original centers at source pixel size and clips. |
+| `filter` | `bilinear`, `nearest` | Bilinear is the default; nearest preserves pixel edges. |
+| `tint` | Quoted `#RRGGBB` | Multiplies image color; default white. |
+| `opacity` | 0–1 | Multiplies image alpha; default 1. Disabled images additionally use 45% alpha. |
+| `slice_left`, `slice_right`, `slice_top`, `slice_bottom` | Nonnegative integers | Source-pixel borders for nine-slice scaling; default zero. Opposing borders must fit the source. Borders shrink proportionally for smaller destinations. |
+
+`!ui | reload | logo |+|` and `!logo | reload |+|` reload the standard image,
+including other widgets sharing the file. A failed reload retains the current
+image. Images obey nested frame/scroll clipping and responsive widget sizing.
+PNG alpha uses source-over composition; transparent edges remain transparent
+when bilinear filtering scales them.
+
+Encoded files are limited to 64 MiB, dimensions to 8192 per side and 16
+megapixels, and decoded resources to 128 MiB per program. Removing the last
+widget releases its resource. UI/program cleanup releases all image resources.
+Existing packed sprites remain supported on their existing platforms.
 
 ### Widget event listeners
 
@@ -1859,6 +2406,11 @@ already held outside remains blocked until released.
 Give a gameplay action a name, then use that name instead of repeating its
 physical keys in game logic. Existing key polling and key listeners still work.
 
+On Windows, add XInput controller buttons and digital stick directions to the
+same bindings. `!input | bind | jump | SPACE | PAD_A |+|` accepts either control.
+Use `PAD_DPAD_UP`, `PAD_LY_UP`, `PAD_RT` and the other matching button, stick,
+and trigger names. `PAD2_`, `PAD3_`, and `PAD4_` select the other controller slots.
+
 ```text
 !var | jumps | 0 |+|
 !input | bind | jump | SPACE | W |+|
@@ -1995,8 +2547,8 @@ and cancels its active/pending callback. Other key/actions keep their handlers.
 ```
 
 `off` does not unregister `!onpress` hotkeys or disable polling. A fatal callback
-error reports its body line and disables that binding; a fatal main-program
-error clears the program's input handlers.
+error reports its body line and aborts the program, including its other input
+handlers and tasks. This is the same fatal policy as the main program.
 
 Events use the same platform input backends and focus rules as polling. The
 engine samples once per OBS tick; this is not an operating-system keyboard hook,
@@ -2182,6 +2734,12 @@ Accepted key names are `A`–`Z`, `0`–`9`, `NUMPAD0`–`NUMPAD9`, `NUMPAD_DECI
 Text input accepts keypad digits, decimal point, and `+ - * /` (plus a keypad separator where provided). On Windows, turn **Num Lock on** to type digits; Num Lock off retains the operating system's navigation behavior. The Linux X11 fallback uses XKB to distinguish numeric text from keypad navigation with Num Lock/Shift. Keypad Enter submits through `ENTER` rather than inserting a character. These mappings follow [Windows virtual-key codes](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes) and [X11 keyboard symbol lookup](https://www.x.org/releases/current/doc/libX11/XKB/xkblib.html).
 
 For naming parts or files, call `!input | text | typed |+|` once per frame and append `typed` to your editor's own text field. The command returns printable UTF-8 from OBS interaction events where available. Its Windows, Linux/X11, and macOS polling fallback supports US keyboard letters, numbers, spaces, common punctuation, Shift, and Backspace, one character per key press; it does not implement key repeat or full IME text composition. Control/Alt combinations are ignored, as are Command combinations on macOS. The script decides how to handle `\b`, Enter, and on-screen focus. On Linux/X11 and macOS, keep the supported OBS window focused; other Linux sessions still require a working Interact event path.
+
+Standalone game windows also deliver printable UTF-8 text and committed IME text.
+Text updates are consumed once per input context; held text keys can repeat.
+Control/Alt/Meta shortcuts are excluded, while Backspace is available as `\b`
+for scripts that manage their own text fields. UI input widgets manage their own
+focus and editing behavior.
 
 For music timing, `!media | Music | restart |+|` starts a media source, `!media_wait | Music | 12.5s |+|` waits until an **absolute** playhead position, and `!media_time | Music | playhead_ms |+|` reads the current position. Absolute cues avoid drift from chains of relative waits. `!wait | frame` yields until the next OBS tick and updates `tick`; `!wait | 500ms` waits for an elapsed wall-clock duration. Numeric milliseconds and existing time suffixes remain supported. Drawing code should normally use `frame`, then multiply speed by `tick`.
 
@@ -2457,11 +3015,39 @@ Create a reusable OBS media source from an audio file, then play it by name:
 !sound | delete | ClickSound |+|
 ```
 
-Creation accepts `name`, `file`, optional `volume` (0–1, default 0.5), and
-`monitor` (boolean, default false), grouped or separated by pipes. Relative
+Creation accepts `name`, `file`, optional `volume` (0–1, default 0.5),
+`monitor` (boolean, default false), and `loop` (boolean, default false), grouped
+or separated by pipes. Relative
 file paths follow the main program directory in File output mode and the engine
 directory in Text/Input mode. The file must exist. OBS's bundled media source
 decodes the audio; no additional library is installed.
+
+Use `!sound | SoundName | resume |+|` after pausing. Configure looping for an
+engine-created sound with `!sound | SoundName | loop | true |+|`.
+
+The Windows standalone player supports mono and stereo PCM or 32-bit float
+WAVs. It also accepts `pitch` from `0.25` to `4` on creation and as an action.
+For spatial volume and stereo position, pass a listener-relative position.
+
+```text
+!sound | create | name:Bell,file:"audio/bell.wav",volume:0.6,pitch:1.2 |+|
+!sound | Bell | spatial | {x:-3,y:0,z:1,range:20} |+|
+!sound | Bell | play |+|
+!sound | Bell | pitch | 0.9 |+|
+```
+
+`spatial` also accepts `source:"ObjectName"`. It measures the object's
+position relative to the 3D camera. Supply `listener:"ObjectName"` to use
+another object's position and orientation. Call the command again as the
+source or listener moves. The optional `near` distance keeps the sound at
+full volume until attenuation starts. `range` is the distance at which
+the sound becomes silent. OBS playback applies stereo balance and volume to
+a sound created by the running program. Standalone applies stereo panning
+and gain to its WAV voice.
+
+```text
+!sound | Bell | spatial | {source:"BellModel",near:1,range:20} |+|
+```
 
 `monitor:true` sends sound to OBS's configured monitoring device **and** stream/
 recording output. Configure that device in OBS audio settings. `monitor:false`
@@ -2586,6 +3172,22 @@ Large inputs and returned tables take time to transfer. Divide work into
 manageable jobs and use `!await` or `!wait | frame` while waiting. Results are
 available only when their complete value has been delivered; check `state`
 before reading them.
+
+### Worker job references
+
+Use a worker's result variable to act on that job.
+
+```text
+!worker | (6 * 7) | -> | job |+|
+!job | read | -> | report |+|
+!job | cancel |+|
+!job | release |+|
+```
+
+`read` returns the current status, so check its `state` before using the
+result. For an existing named job, use `!worker | name:job_name | -> | job`.
+A reference expires when the job is released or replaced. The result table
+retains any values already delivered to it.
 
 ### Repeating a worker start
 
@@ -2749,6 +3351,22 @@ host invalidates its old invitation.
 Keep a frame loop or registered event handler alive: socket work runs on OBS
 ticks, and `receive` pops one queued event without waiting. Program completion
 (no remaining main work, tasks, or block handlers) closes its connections.
+
+### Connection references
+
+After hosting or joining, look up the endpoint once and use its reference.
+
+```text
+!connection | name:game | -> | match |+|
+!match | send | text:"Ready" |+|
+!match | receive | -> | packet |+|
+!match | status | -> | status_info |+|
+!match | close |+|
+```
+
+A host reference also supports `invite` with the usual fields and a result
+destination. Use `!network | name:game | -> | match` for a TCP endpoint. If you replace an
+endpoint under the same name, look up the new endpoint before using it.
 
 ### Connection commands
 
@@ -3099,7 +3717,7 @@ This index covers the engine's public command families. `[…]` means optional; 
 
 | Command | Form / effect |
 | --- | --- |
-| `!!engine` | `on_scene_change`, `on_focus_loss`, `on_error`, `budget`, `diagnostics`, `preload`, `restart`, `stop`. See [engine super commands](#engine-super-commands). |
+| `!!engine` | `on_scene_change`, `on_focus_loss`, `on_error`, `budget`, `diagnostics`, `preload`, `run`, `restart`, `stop`. See [engine super commands](#engine-super-commands). |
 | `!var` | `name_or_type_name \| value`; assignment, including fields such as `player.x`. Add `local` for a local name. |
 | `!save`, `!load` | `name`; `name \| fallback`. OBS-settings persistence for scalar values. |
 | `!log` | `message_or_expression`; write to OBS log. Literal messages can interpolate `(variable)` in fallback text. |
@@ -3136,11 +3754,12 @@ This index covers the engine's public command families. `[…]` means optional; 
 
 | Command | Form / effect |
 | --- | --- |
-| `!canvas` | `create`, `use`, `fill`, `rectangle`, `rectangles`, `circle`, `text`, `snapshot`, `restore`, `update`. See [full field table](#pixel-canvas). |
+| `!canvas` | `create`, `use`, `clear`, `fill`, `rectangle`, `rectangles`, `circle`, `text`, `snapshot`, `restore`, `update`. `create` and `use` accept `-> \| variable` to return a canvas reference. See [full field table](#pixel-canvas). |
 | `!array` / `!array.unpack` | `unpack \| name \| type \| encoding \| data \| [count]` positionally, or named fields in any order; decode a packed numeric table. |
-| `!array.push/pop/remove/clear/copy/shift` | List/table operations described [above](#tables-and-arrays). |
-| `!sprite` | `create \| name \| width \| height \| palette \| pixels`; `draw \| name \| x \| y`. |
-| `!animation` | `create` with `frames` or packed `pixels`; `draw \| name \| time \| x \| y`; `done \| name:animation \| { ... }`. |
+| `!array.push`, `!array.pop`, `!array.remove`, `!array.clear`, `!array.copy`, `!array.shift` | List/table operations described [above](#tables-and-arrays). |
+| `!sprite` | `create \| name \| width \| height \| palette \| pixels`; `draw \| name \| x \| y`; `name:... \| -> \| variable`. |
+| `!animation` | `create` with `frames` or packed `pixels`; `draw \| name \| time \| x \| y`; `done \| name:animation \| { ... }`; `name:... \| -> \| variable`. |
+| `!reference_name` | Call a command through a reference stored with `->`, such as `!referenced \| draw \| time:elapsed,x:50,y:30`. See [sprite and animation references](#sprite-and-animation-references). |
 
 ### Input, tasks, objects, and extensions
 
@@ -3153,7 +3772,7 @@ This index covers the engine's public command families. `[…]` means optional; 
 | `!projector` | `fullscreen \| [monitor:index]`; Windows `controls \| escape:game/default,exit_key:F11` and `close`; configurable game/projector keys and focused-projector closure. |
 | `!onpress` | `hotkey_name \| press_label \| [release_label]`; register an OBS hotkey and callbacks. |
 | `!start_task`, `!start_independent_task` | `label_or_block`; the independent form also accepts `-> \| task_name`. Cooperative tasks. Older `!run`/`!spawn` work. |
-| `!worker` | `expression/block/label \| result_name` or `expression/block/label \| -> \| result_name`; isolated native computation. `done/error/cancelled/finished \| job \| { ... }` register callbacks. `read`, `cancel`, `release`, and `clear \| scope/program` manage jobs. Older aliases remain compatible. |
+| `!worker` | `expression/block/label \| result_name` or `expression/block/label \| -> \| result_name`; isolated native computation. `done/error/cancelled/finished \| job \| { ... }` register callbacks. `name:... \| -> \| variable` looks up a job. `read`, `cancel`, `release`, and `clear \| scope/program` manage jobs. Older aliases remain compatible. |
 | `!connection` (`!websocket` alias) | `addresses`, `host`, `invite`, `decode`, `join`, `send`, `receive`, `status`, `close`, `configure`; dedicated encrypted game messaging with private codes, independent of OBS remote control. See [connection messaging](#connection-messaging). |
 | `!network` | `addresses`, `host`, `invite`, `decode`, `join`, `send`, `receive`, `status`, `close`, `configure`; local LAN interface detection and generic TCP with private connection codes, TLS authentication and named attributes. See [networking](#tcp-networking). |
 | `!clipboard` | `copy` with `text` / `paste`, both with `into`; explicit local Windows clipboard access. See [clipboard access](#clipboard-access). |
