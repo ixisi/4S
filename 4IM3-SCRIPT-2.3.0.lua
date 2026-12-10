@@ -185,6 +185,7 @@ ffi.cdef [[
     void gs_blend_state_push(void);
     void gs_blend_state_pop(void);
     void gs_enable_blending(bool enable);
+    void gs_blend_function_separate(int src_c,int dst_c,int src_a,int dst_a);
     void gs_enable_depth_test(bool enable);
     int gs_get_cull_mode(void);
     void gs_set_cull_mode(int mode);
@@ -349,6 +350,7 @@ function generate_stack_trace(src, thread_name, queue, labels, call_stack, curr_
         end
 
         local true_line = (queue and queue._line_map) and queue._line_map[curr_idx] or curr_idx
+        local source_file=queue and queue._file_map and queue._file_map[curr_idx]
         local curr_label = safe_get_label(labels, curr_idx or 1)
         trace = trace .. " => at: <" .. curr_label .. "> (Line " .. tostring(true_line or "unknown") .. ", Context " ..
                     context_text(curr_ctx) .. ")\n"
@@ -359,6 +361,7 @@ function generate_stack_trace(src, thread_name, queue, labels, call_stack, curr_
             trace = trace .. "    command: " .. summary .. "\n"
         end
 
+        if source_file then trace = trace .. "  File: " .. source_file .. "\n" end
         if type(call_stack) == "table" and #call_stack > 0 then
             for i = #call_stack, 1, -1 do
                 local frame = call_stack[i]
@@ -384,9 +387,12 @@ function generate_stack_trace(src, thread_name, queue, labels, call_stack, curr_
             if ENGINE_UI then ENGINE_UI.clear(src) end
         end
     end
-    obslua.script_log(obslua.LOG_WARNING, redact_network_credentials(trace))
-    if src and (src.engine_on_error=='reset' or src.engine_on_error=='stop') then
-        src.engine_control_pending=src.engine_on_error
+    obslua.script_log(obslua.LOG_ERROR or obslua.LOG_WARNING, redact_network_credentials(trace))
+    if src then
+        -- All execution contexts share the program's fatal boundary. Ending
+        -- only the failed queue could otherwise return to a caller or leave
+        -- background tasks running after a fatal diagnostic.
+        src.engine_control_pending=src.engine_on_error=='reset' and 'reset' or 'stop'
     end
 end
 
@@ -412,6 +418,33 @@ function resolve_command_text(ctx,raw)
     if type(value)=='table' and value._is_fatal_error then return nil,tostring(value.msg) end
     if type(value)~='string' and type(value)~='number' then return nil,'Expected text or a number' end
     return tostring(value)
+end
+
+function register_command_reference(ctx,ref,family,name,target)
+    ctx=ctx.native_worker_program or ctx
+    ctx.command_references=ctx.command_references or setmetatable({},{__mode="k"})
+    ctx.command_references[ref]=setmetatable({family=family,name=name,target=target},{__mode="v"})
+end
+function assign_command_reference(ctx,destination,family,name,target)
+    local ref={name=name}
+    local written=update_variable_state(ctx,destination,ref)
+    if is_fatal(written) then return false,written.msg end
+    register_command_reference(ctx,ref,family,name,target)
+    return true
+end
+
+function explicit_time_value(raw,milliseconds_per_unit)
+    if type(raw)~="string" then return nil end
+    local amount,unit=raw:match("^%s*([+-]?[%d.]+)%s*(%a+)%s*$")
+    local multiplier=unit and ({ms=1,s=1000,mi=60000,hr=3600000})[unit]
+    local value=tonumber(amount)
+    if value and multiplier then return value*multiplier/milliseconds_per_unit end
+end
+function evaluate_time_value(ctx,raw,milliseconds_per_unit)
+    local literal=explicit_time_value(raw,milliseconds_per_unit)
+    if literal~=nil then return literal end
+    local value=evaluate_math(ctx,raw)
+    return explicit_time_value(value,milliseconds_per_unit) or value
 end
 
 function parse_value(src, current_val, input_value)
@@ -1052,6 +1085,7 @@ function step_thread_task(src, task, max_ops, deadline_ms)
             break
         end
 
+        if src.studio_debug_hook and src.studio_debug_hook(src,task) then return true end
         local profile_start=src.engine_diagnostics_enabled and engine_tick_now_ms() or nil
         local success, result, target = with_thread_context(src, task, function()
             return func(src, task.state)
@@ -1257,7 +1291,7 @@ function valid_result_destination(value)
         is_complete_value_path and is_complete_value_path(value)) or false
 end
 
-local function prepare_function_call(src, name, raw_args)
+local function prepare_function_call(src, name, raw_args, check_only)
     local definition = src.functions[name]
     local parameters = definition.params or {}
     local parameter_names = definition.param_names or {}
@@ -1280,7 +1314,7 @@ local function prepare_function_call(src, name, raw_args)
             item = safe_trim(item)
             if item ~= "" then
                 local key, raw_value = item:match("^([A-Za-z_][%w_]*)%s*:%s*(.+)$")
-                local value = preprocess_runtime_arg(src, name, raw_value or item)
+                local value = check_only or preprocess_runtime_arg(src, name, raw_value or item)
                 if is_fatal(value) then return false, value.msg end
                 if key then
                     if key == "args" then
@@ -1317,13 +1351,14 @@ local function prepare_function_call(src, name, raw_args)
             if parameter.default == nil then
                 return false, "Function Error: Missing parameter '" .. parameter.name .. "' in !" .. name
             end
-            local value = preprocess_runtime_arg(src, name, parameter.default)
+            local value = check_only or preprocess_runtime_arg(src, name, parameter.default)
             if is_fatal(value) then return false, value.msg end
             values[parameter.name] = value
         end
         positional[parameter_index] = values[parameter.name]
         positional[parameter.name] = values[parameter.name]
     end
+    if check_only then return true end
     values.args = positional
     return "FN_CALL", {target = name, args = values, ret_var = ret_var}
 end
@@ -1336,6 +1371,11 @@ function compile_line(cmd, args)
 
     cmd = safe_trim(cmd)
     args = args or {}
+    if cmd == "view" then
+        if INPUT_EVENTS and INPUT_EVENTS.is_handler('world3d',args) then return compile_line('world3d',args) end
+        return ENGINE_VIEW.compile(args)
+    end
+    if cmd == "__view" then return function(ctx,state) return engine.__view(ctx,state,args) end end
     if cmd:sub(1,1)=='!' then
         if cmd~='!engine' then return function() return false,'Super Command Error: Unknown !!'..cmd:sub(2) end end
         return engine_super_compile(args)
@@ -1368,18 +1408,28 @@ function compile_line(cmd, args)
             args={_ui_parent=original_args._ui_parent,_ui_member=original_args._ui_member}
             for index=1,arrow_index-1 do args[index]=original_args[index] end
             if engine[cmd] then
+                -- A name and result destination can look up an existing resource.
+                local resource_name=#args==1 and tostring(args[1]):match("^%s*[Nn][Aa][Mm][Ee]%s*:%s*(.+)$")
+                if resource_name then
+                    if cmd=="worker" then
+                        args[1],args[2]="ref",resource_name
+                    elseif cmd=="world3d" or cmd=="connection" or cmd=="websocket" or
+                           cmd=="network" or cmd=="sprite" or cmd=="animation" then
+                        args[1],args[2]="ref","name:"..resource_name
+                    end
+                end
                 local action=tostring(args[1] or ""):lower()
                 local field
                 if cmd=="connection" or cmd=="websocket" or cmd=="network" then
-                    if ({addresses=true,invite=true,decode=true,send=true,receive=true,status=true})[action] then field="into" end
+                    if ({addresses=true,ref=true,invite=true,decode=true,send=true,receive=true,status=true})[action] then field="into" end
                 elseif cmd=="clipboard" and (action=="copy" or action=="paste") then field="into"
                 elseif cmd=="runtime" and (action=="stats" or action=="timings" or action=="diagnostics" or action=="preload") then field="into"
                 elseif cmd=="ui" and (action=="get" or action=="value" or action=="state") then field="into"
                 elseif cmd=="physics" and action=="step" then field="into"
                 elseif cmd=="world3d" then
-                    if ({list=true,get=true,bounds=true,snapshot=true,pick=true,import=true,
-                         save=true,load=true,export=true,camera=true,spotlight=true,background=true,animate=true,
-                         mesh=true,instances=true,stats=true,view=true})[action] then field="into" end
+                    if ({list=true,ref=true,get=true,pose=true,bounds=true,snapshot=true,pick=true,import=true,
+                         save=true,load=true,export=true,camera=true,spotlight=true,light=true,background=true,animate=true,
+                         mesh=true,instances=true,stats=true,view=true,navigate=true,steer=true,agent=true})[action] then field="into" end
                 elseif cmd=="array.unpack" or cmd=="array" and action=="unpack" then field="name" end
                 if field then
                     local first=cmd=="array.unpack" and 1 or 2
@@ -1410,6 +1460,8 @@ function compile_line(cmd, args)
                         if #args~=1 then result_error="Expected input | pointer | -> | variable"
                         else args._result_target=result_target end
                     else result_error="This input action does not return data" end
+                elseif cmd=="canvas" or ((cmd=="sprite" or cmd=="animation") and (action=="create" or action=="ref")) then
+                    args._result_target=result_target
                 elseif cmd=="array.copy" then
                     if #args~=1 then result_error="Expected array.copy | source | -> | variable"
                     else table.insert(args,1,result_target) end
@@ -1417,8 +1469,8 @@ function compile_line(cmd, args)
                     if #args~=1 then result_error="Omit the positional output variable when using ->"
                     else args[2]=result_target end
                 elseif cmd=="worker" then
-                    if action=="read" or action=="get_result" then
-                        if #args~=2 then result_error="Expected worker | read | job | -> | variable"
+                    if action=="read" or action=="get_result" or action=="ref" then
+                        if #args~=2 then result_error="Expected worker | "..action.." | job | -> | variable"
                         else args[3]=result_target end
                     elseif ({start=true,cancel=true,release=true,remove=true,clear=true,stop_all=true})[action] then
                         result_error="This worker action does not return data"
@@ -1436,7 +1488,7 @@ function compile_line(cmd, args)
         end
         if result_error then
             local message="Result Error in !"..cmd..": "..result_error
-            return function() return false,message end
+            return function() return false,message end,message
         end
     end
 
@@ -1584,7 +1636,7 @@ function compile_line(cmd, args)
     -- widget, module, or selected source method to a different command.
     local function command_hint(src)
         if src.ui_state and src.ui_state.widgets[cmd] then
-            return '; widget is outside this scope, use !ui | get first'
+            return '; '..ENGINE_UI.lookup_hint(cmd)
         end
         if #cmd>64 then return '' end
         local wanted=cmd:lower();local best,score=nil,#wanted<=4 and 1 or 2
@@ -1608,7 +1660,25 @@ function compile_line(cmd, args)
         end
         return best and ('; did you mean !'..best..'?') or ''
     end
-    -- fallback object method invocation
+    -- Assignment syntax shares the fallback with selected-source methods.
+    local operator,operand
+    if type(args[1])=="string" then
+        operator,operand=safe_trim(args[1]):match("^([+*/%-]?=)%s*(.*)$")
+        if operator then
+            if operand:sub(1,1)=="=" or not valid_result_destination(cmd) then
+                operator=nil
+            elseif operand=="" and #args==2 then
+                operand=args[2]
+            end
+        end
+    end
+    local function source_method(item)
+        for part in cmd:gmatch("[^%.]+") do
+            if type(item)~="table" then return nil end
+            item=item[part]
+        end
+        if type(item)=="function" then return item end
+    end
     local widget_command
     return function(src, override_state)
         local dynamic_command=engine[cmd]
@@ -1621,11 +1691,42 @@ function compile_line(cmd, args)
         if src.functions and src.functions[cmd] then
             return prepare_function_call(src, cmd, original_args)
         end
-        if ENGINE_UI.member(src,cmd,original_args._ui_parent) then
+        if src.ui_state and ENGINE_UI.member(src,cmd,original_args._ui_parent) then
             widget_command=widget_command or ENGINE_UI.compile_member(cmd,original_args)
             return widget_command(src,override_state or src.state)
         end
+        local program=src.native_worker_program or src
+        local references=program.command_references
+        if src.canvas_references or src.world3d_references or references then
+            local _,value=retrieve_scope(src.active_scope,cmd)
+            local identity=type(value)=="table" and src.canvas_references and src.canvas_references[value]
+            if identity then
+                if result_target then return false,"Canvas Error: Canvas reference commands do not return values" end
+                return engine.canvas(src,override_state or src.state,original_args,identity)
+            end
+            identity=type(value)=="table" and src.world3d_references and src.world3d_references[value]
+            if identity then
+                return engine.world3d(src,override_state or src.state,args,identity,result_target)
+            end
+            identity=type(value)=="table" and references and references[value]
+            if identity then
+                return engine[identity.family](src,override_state or src.state,args,identity,result_target)
+            end
+        end
         local items = src.active_sources or {src.scene_item}
+        if operator then
+            local has_method=false
+            for _,item in ipairs(items) do
+                if source_method(item) then has_method=true;break end
+            end
+            if not has_method then
+                local split=safe_trim(args[1])==operator
+                if result_target or operand=="" or #args~=(split and 2 or 1) then
+                    return false,"Variable Error: Expected one value after "..operator
+                end
+                return COMPILED_VAR_BASE(src,override_state or src.state,{cmd,operand},operator)
+            end
+        end
         if #items == 0 then
             return false, "Unknown command or no selected source method: !" .. tostring(cmd)..command_hint(src)
         end
@@ -1639,19 +1740,8 @@ function compile_line(cmd, args)
 
         for _, item in ipairs(items) do
             if item then
-                local func = item
-                local func_found = true
-
-                for part in string.gmatch(cmd, "[^%.]+") do
-                    if type(func) == "table" then
-                        func = func[part]
-                    else
-                        func_found = false
-                        break
-                    end
-                end
-
-                if not func_found or type(func) ~= "function" then
+                local func = source_method(item)
+                if not func then
                     return false, "Unknown object method: !" .. tostring(cmd)..command_hint(src)
                 end
 
@@ -1734,7 +1824,7 @@ function compile_line(cmd, args)
     end
 end
 
-function update_variable_state(src, var_name, var_value, explicit_type, force_local)
+function update_variable_state(src, var_name, var_value, explicit_type, force_local, existing_keys)
     if not var_name or type(var_name) ~= "string" then
         return nil
     end
@@ -1742,7 +1832,7 @@ function update_variable_state(src, var_name, var_value, explicit_type, force_lo
 
     -- Normalize dynamic path syntax on writes too
     local ok_expand, expanded_name = pcall(function()
-        return expand_dynamic_path(src, var_name)
+        return existing_keys and var_name or expand_dynamic_path(src, var_name)
     end)
     if not ok_expand then
         return make_fatal and make_fatal(expanded_name) or {
@@ -1769,6 +1859,9 @@ function update_variable_state(src, var_name, var_value, explicit_type, force_lo
         target_scope=src.active_scope
     else
         target_scope,existing_root=retrieve_scope(src.active_scope,root_var)
+    end
+    if existing_keys and not target_scope then
+        return make_fatal("Variable Error: Unknown variable '"..root_var.."'")
     end
     if force_local or not target_scope then target_scope=src.active_scope end
     local scope_types=src.scope_type_registry and src.scope_type_registry[target_scope]
@@ -1809,7 +1902,7 @@ function update_variable_state(src, var_name, var_value, explicit_type, force_lo
     end
 
     if var_name:find("%.") or var_name:find("%[") then
-        local parts = resolve_pointer_keys(src, var_name)
+        local parts = existing_keys or resolve_pointer_keys(src, var_name)
         if type(parts) == "table" and parts._is_fatal_error then
             return parts
         end
@@ -1862,6 +1955,7 @@ function update_variable_state(src, var_name, var_value, explicit_type, force_lo
             local actual_key = tonumber(key) or key
 
             if type(current[actual_key]) ~= "table" then
+                if existing_keys then return make_fatal("Variable Error: Missing field '"..var_name.."'") end
                 current[actual_key] = {}
             end
             current = current[actual_key]
@@ -1869,6 +1963,9 @@ function update_variable_state(src, var_name, var_value, explicit_type, force_lo
 
         local final_key = parts[#parts]
         local actual_final = tonumber(final_key) or final_key
+        if existing_keys and rawget(current,actual_final)==nil then
+            return make_fatal("Variable Error: Missing field '"..var_name.."'")
+        end
         current[actual_final] = resolved_val
 
     else
@@ -2811,19 +2908,23 @@ engine["fetch"] = function(src, state, args)
         temp_dir = temp_dir:gsub("\\", "/")
         state.temp_json = temp_dir .. "/4im3_" .. state.fetch_id .. ".json"
         state.temp_done = temp_dir .. "/4im3_" .. state.fetch_id .. ".done"
+        state.temp_status = state.temp_done .. ".tmp"
         state.temp_script = temp_dir .. "/4im3_" .. state.fetch_id .. (is_win and ".bat" or ".sh")
-        ACTIVE_FETCH_FILES[state.fetch_id] = {state.temp_json, state.temp_done, state.temp_script}
+        ACTIVE_FETCH_FILES[state.fetch_id] = {state.temp_json, state.temp_done, state.temp_status, state.temp_script}
         local request='curl --fail --silent --show-error --location --proto "=http,https" --proto-redir "=http,https" --connect-timeout 10 --max-time 20 --url '
         if is_win then
             local win_json = state.temp_json:gsub("/", "\\")
             local win_done = state.temp_done:gsub("/", "\\")
+            local win_status = state.temp_status:gsub("/", "\\")
             local win_script = state.temp_script:gsub("/", "\\")
 
             local bat = io.open(state.temp_script, "w")
             if not bat then ACTIVE_FETCH_FILES[state.fetch_id]=nil;return false,'Fetch Error: Cannot create request script' end
             bat:write('@echo off\nsetlocal DisableDelayedExpansion\n')
             bat:write(request..fetch_quote(state.url,true)..' --output '..fetch_quote(win_json,true)..'\n')
-            bat:write('echo %errorlevel% > '..fetch_quote(win_done,true)..'\n')
+            -- Finish from this line because the engine can delete the batch file as soon as the status is published.
+            bat:write('echo %errorlevel% > '..fetch_quote(win_status,true)..' && move /Y '..
+                      fetch_quote(win_status,true)..' '..fetch_quote(win_done,true)..' > nul & exit /b\n')
             bat:close()
             os.execute('start "" /B cmd.exe /D /V:OFF /C ""'..win_script..'""')
         else
@@ -2831,7 +2932,8 @@ engine["fetch"] = function(src, state, args)
             if not sh then ACTIVE_FETCH_FILES[state.fetch_id]=nil;return false,'Fetch Error: Cannot create request script' end
             sh:write('#!/bin/sh\n')
             sh:write(request..fetch_quote(state.url,false)..' --output '..fetch_quote(state.temp_json,false)..'\n')
-            sh:write('printf "%s" "$?" > '..fetch_quote(state.temp_done,false)..'\n')
+            sh:write('printf "%s" "$?" > '..fetch_quote(state.temp_status,false)..' && mv -f '..
+                     fetch_quote(state.temp_status,false)..' '..fetch_quote(state.temp_done,false)..'\n')
             sh:close()
             os.execute('sh '..fetch_quote(state.temp_script,false)..' >/dev/null 2>&1 &')
         end
@@ -2841,11 +2943,14 @@ engine["fetch"] = function(src, state, args)
         return false
     end
 
+    local exit_code
     local done_file = io.open(state.temp_done, "r")
     if done_file then
-        local exit_code=tonumber(done_file:read('*a'))
+        exit_code=tonumber(done_file:read('*a'))
         done_file:close()
+    end
 
+    if exit_code then
         local json_file = io.open(state.temp_json, "r")
         local result = ""
         if json_file then
@@ -2857,7 +2962,7 @@ engine["fetch"] = function(src, state, args)
         os.remove(state.temp_done)
         os.remove(state.temp_script)
         ACTIVE_FETCH_FILES[state.fetch_id] = nil
-        if exit_code~=0 then return false,'Fetch Error: HTTP request failed (curl exit '..tostring(exit_code or 'unknown')..')' end
+        if exit_code~=0 then return false,'Fetch Error: HTTP request failed (curl exit '..tostring(exit_code)..')' end
 
         local final_data = result
         if result and type(result) == "string" and (result:match("^%s*{") or result:match("^%s*%[")) then
@@ -2877,6 +2982,7 @@ engine["fetch"] = function(src, state, args)
         obslua.script_log(obslua.LOG_WARNING, "[4IM3-SCRIPT] Fetch timed out for URL: " .. tostring(state.url))
         os.remove(state.temp_json)
         os.remove(state.temp_done)
+        os.remove(state.temp_status)
         os.remove(state.temp_script)
         ACTIVE_FETCH_FILES[state.fetch_id] = nil
         return false,'Fetch Error: Request timed out'
@@ -2988,7 +3094,7 @@ local function resolve_loop_target(labels, global_registry, target_label)
                (global_registry and (global_registry[clean_target] or global_registry[angle_target])) or nil
 end
 
-local function run_compiled_queue_sync(src, queue, labels, start_idx, scope, ctx_id)
+local function run_compiled_queue_sync(src, queue, labels, start_idx, scope, ctx_id, frame_serial)
     local runner = {
         queue = queue,
         labels = labels,
@@ -3011,8 +3117,15 @@ local function run_compiled_queue_sync(src, queue, labels, start_idx, scope, ctx
     local state_map = {}
     local safety_counter = 0
     local max_steps = 100000
+    local last_frame = frame_serial and frame_serial()
 
     while runner.current_idx >= 1 and runner.current_idx <= #runner.queue do
+        if frame_serial then
+            local frame = frame_serial()
+            if frame ~= last_frame then
+                safety_counter, last_frame = 0, frame
+            end
+        end
         safety_counter = safety_counter + 1
         if safety_counter > max_steps then
             return false, "Loop Error: Synchronous execution exceeded safety limit"
@@ -3233,7 +3346,7 @@ engine["loop"] = function(src, state, args)
         local new_ctx = src.next_context_id
         src.next_context_id = src.next_context_id + 1
 
-        local sub_queue, sub_labels = compile_block_text(src, inner_code, new_ctx)
+        local sub_queue, sub_labels = compile_block_text(src, inner_code, new_ctx,nil,args._task_origin)
 
         for i = 1, count do
             local loop_scope = {}
@@ -3580,7 +3693,7 @@ local function parse_table_literal(src, literal, depth)
     return result
 end
 
-engine["var"] = function(src, state, args)
+engine["var"] = function(src, state, args, operator)
     local raw_var_name = args[1]
     local raw_val = args[2]
 
@@ -3610,7 +3723,7 @@ engine["var"] = function(src, state, args)
     -- !var | number x | 10
     -- !var | local x | 10
     -- !var | local number x | 10
-    do
+    if not operator then
         local words = {}
         for word in raw_var_name:gmatch("%S+") do
             table.insert(words, word)
@@ -3634,6 +3747,21 @@ engine["var"] = function(src, state, args)
         return false, "Variable Error: Empty variable name after declaration"
     end
 
+    local existing_keys,current
+    if operator then
+        existing_keys=resolve_pointer_keys(src,var_name)
+        if is_fatal(existing_keys) then return false,existing_keys.msg end
+        local scope
+        scope,current=retrieve_scope(src.active_scope,existing_keys[1])
+        if not scope then return false,"Variable Error: Unknown variable '"..existing_keys[1].."'" end
+        for i=2,#existing_keys do
+            local key=tonumber(existing_keys[i]) or existing_keys[i]
+            if type(current)~="table" or rawget(current,key)==nil then
+                return false,"Variable Error: Missing field '"..var_name.."'"
+            end
+            current=rawget(current,key)
+        end
+    end
     local resolved_val = nil
 
     if raw_val == "[]" or raw_val == "{}" then
@@ -3704,7 +3832,19 @@ engine["var"] = function(src, state, args)
         return false, "Variable Error: Assignment resolved to nil for '" .. tostring(var_name) .. "'"
     end
 
-    local write_success = update_variable_state(src, var_name, resolved_val, explicit_type, force_local)
+    if operator and operator~="=" then
+        if type(current)~="number" or type(resolved_val)~="number" then
+            return false,"Variable Error: "..operator.." needs numeric operands"
+        end
+        if operator=="+=" then resolved_val=current+resolved_val
+        elseif operator=="-=" then resolved_val=current-resolved_val
+        elseif operator=="*=" then resolved_val=current*resolved_val
+        elseif operator=="/=" then
+            if resolved_val==0 then return false,"Variable Error: Division by zero" end
+            resolved_val=current/resolved_val
+        end
+    end
+    local write_success = update_variable_state(src, var_name, resolved_val, explicit_type, force_local, existing_keys)
     if is_fatal(write_success) then
         return false, write_success.msg
     end
@@ -4434,7 +4574,13 @@ local raymaze_source_info = {
             graphics.gs_texture_set_image(data.texture, frame.published_pixels or frame.pixels, frame.w * 4, false)
             data.uploaded = frame.version
         end
+        if frame.ui_straight_alpha then
+            graphics.gs_blend_state_push()
+            graphics.gs_enable_blending(true)
+            graphics.gs_blend_function_separate(4,5,1,5)
+        end
         graphics.obs_source_draw(data.texture, 0, 0, data.width, data.height, false)
+        if frame.ui_straight_alpha then graphics.gs_blend_state_pop() end
     end,
     destroy = function(data)
         if interaction_current == data then interaction_current = nil end
@@ -4624,11 +4770,44 @@ uniform float4 SpotSettings;
 uniform float4 ObjectScale;
 uniform float4 ClipPlane;
 uniform float4 ClipSettings;
+uniform float4 PbrMaterial;
+uniform float4 PbrEye;
+uniform float4 ShadowSettings;
+uniform float4 ShadowX;
+uniform float4 ShadowY;
+uniform float4 ShadowZ;
+uniform float4 ShadowOptions;
+uniform float4 NormalSettings;
+uniform float4 ParticleClock;
+uniform float4 ParticleMotion;
+uniform float4 SkyLight;
+uniform float4 GroundLight;
+uniform float4 EnvironmentUp;
+uniform float4 ReflectionSettings;
+uniform float4 ReflectionX;
+uniform float4 ReflectionZ;
+uniform float4 ExtraLightCount;
+uniform float4 GltfAlpha;
+uniform float4 GltfEmission;
+uniform float4 GltfMaps;
+uniform texture2d ShadowBoxes;
 uniform texture2d Diffuse;
+uniform texture2d NormalMap;
+uniform texture2d ReflectionMap;
+uniform texture2d ExtraLights;
+uniform texture2d MetallicRoughnessMap;
+uniform texture2d OcclusionMap;
+uniform texture2d EmissionMap;
+sampler_state ReflectionSampler { Filter = Linear; AddressU = Wrap; AddressV = Clamp; };
 sampler_state DiffuseSampler {
     Filter = Linear;
     AddressU = Wrap;
     AddressV = Wrap;
+};
+sampler_state ShadowSampler {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
 };
 struct Vertex {
     float4 pos : POSITION;
@@ -4644,13 +4823,162 @@ struct PixelVertex {
 PixelVertex VSMain(Vertex input)
 {
     PixelVertex output;
-    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    float3 position=input.pos.xyz;
+    if (ParticleClock.y>0.0) {
+        float age=ParticleClock.x-input.uv.y*ParticleClock.y*0.6;
+        if (ParticleClock.z>0.5 && age>=0.0) age=age-ParticleClock.y*floor(age/ParticleClock.y);
+        float life=max(0.0,1.0-age/ParticleClock.y);
+        float angle=input.uv.x*6.283185307;
+        float radial=0.25+0.75*frac(input.uv.x*17.13);
+        float spread=ParticleMotion.x*radial*age;
+        position=position*(life*ParticleClock.w)+float3(cos(angle)*spread,
+            ParticleMotion.y*age+0.5*ParticleMotion.z*age*age,sin(angle)*spread);
+        if (age<0.0 || age>=ParticleClock.y) position=float3(0.0,0.0,0.0);
+    }
+    output.pos = mul(float4(position, 1.0), ViewProj);
     output.color = input.color;
     output.uv = input.uv;
-    output.localPos = input.pos.xyz;
+    output.localPos = position;
     return output;
 }
-float4 PSMain(PixelVertex input) : TARGET
+float3 UnitVector(float3 value)
+{
+    return value / max(length(value), 0.00001);
+}
+float3 MappedNormal(float3 n, float3 p, float2 uv)
+{
+    if (NormalSettings.x<=0.0) return n;
+    float3 px=ddx(p), py=ddy(p);
+    float2 tx=ddx(uv), ty=ddy(uv);
+    float determinant=tx.x*ty.y-tx.y*ty.x;
+    if (abs(determinant)<0.00000001) return n;
+    float3 tangent=(px*ty.y-py*tx.y)*sign(determinant);
+    tangent=UnitVector(tangent-n*dot(n,tangent));
+    float3 bitangent=cross(n,tangent);
+    bitangent*=sign(dot(bitangent,(py*tx.x-px*ty.x)*sign(determinant)));
+    float3 map=NormalMap.Sample(DiffuseSampler,uv).xyz*2.0-1.0;
+    return UnitVector(n*map.z+NormalSettings.x*(tangent*map.x+bitangent*map.y));
+}
+float ShadowRay(float3 world, float3 light, float limit)
+{
+    float4 origin = float4(world+0.002*light,1.0);
+    int nextRecord=0;
+    for (int visited=0; visited<int(ShadowSettings.w); visited++) {
+        int i=nextRecord;
+        if (i>=int(ShadowSettings.w)) break;
+        nextRecord=i+1;
+        float columns=max(1.0,ShadowOptions.z);
+        float row=floor(float(i)/columns);
+        float column=(float(i)-row*columns)*3.0;
+        float vCoord=(row+0.5)/max(1.0,ShadowOptions.w);
+        float width=columns*3.0;
+        float4 x = ShadowBoxes.SampleLevel(ShadowSampler,float2((column+0.5)/width,vCoord),0.0);
+        float4 y = ShadowBoxes.SampleLevel(ShadowSampler,float2((column+1.5)/width,vCoord),0.0);
+        if (i>=int(ShadowOptions.x) && x.w < -0.5) {
+            // Stackless mesh BVH: a missed bound jumps past the whole subtree.
+            float3 inverse=1.0/(sign(light)*max(abs(light),0.00000001)+(1.0-abs(sign(light)))*0.00000001);
+            float3 a=min((x.xyz-origin.xyz)*inverse,(y.xyz-origin.xyz)*inverse);
+            float3 b=max((x.xyz-origin.xyz)*inverse,(y.xyz-origin.xyz)*inverse);
+            float nearHit=max(0.0,max(a.x,max(a.y,a.z)));
+            bool parallelMiss=(abs(light.x)<0.00000001 && (origin.x<x.x || origin.x>y.x)) ||
+                (abs(light.y)<0.00000001 && (origin.y<x.y || origin.y>y.y)) ||
+                (abs(light.z)<0.00000001 && (origin.z<x.z || origin.z>y.z));
+            if (parallelMiss || nearHit>=limit || min(b.x,min(b.y,b.z))<nearHit) nextRecord=int(y.w);
+            continue;
+        }
+        float4 z = ShadowBoxes.SampleLevel(ShadowSampler,float2((column+2.5)/width,vCoord),0.0);
+        if (i>=int(ShadowOptions.x)) {
+            float3 e1=y.xyz-x.xyz, e2=z.xyz-x.xyz;
+            float3 h=cross(light,e2), d0=origin.xyz-x.xyz;
+            float det=dot(e1,h);
+            if (abs(det)<0.0000001) continue;
+            float u=dot(d0,h)/det;
+            float3 q=cross(d0,e1);
+            float v=dot(light,q)/det;
+            float hit=dot(e2,q)/det;
+            if (u>=0.0 && v>=0.0 && u+v<=1.0 && hit>0.00001 && hit<limit) return 0.0;
+            continue;
+        }
+        float3 o = float3(dot(origin,x),dot(origin,y),dot(origin,z));
+        if (abs(o.x)<0.50001 && abs(o.y)<0.50001 && abs(o.z)<0.50001) continue;
+        float3 d = float3(dot(light,x.xyz),dot(light,y.xyz),dot(light,z.xyz));
+        float3 lo = float3(-0.5,-0.5,-0.5)-o;
+        float3 hi = float3(0.5,0.5,0.5)-o;
+        if ((abs(d.x)<0.0000001 && abs(o.x)>0.5) ||
+            (abs(d.y)<0.0000001 && abs(o.y)>0.5) ||
+            (abs(d.z)<0.0000001 && abs(o.z)>0.5)) continue;
+        float3 inverse = 1.0 / (sign(d)*max(abs(d),0.0000001) + (1.0-abs(sign(d)))*0.0000001);
+        float3 a = min(lo*inverse,hi*inverse);
+        float3 b = max(lo*inverse,hi*inverse);
+        float hit=max(0.0,max(a.x,max(a.y,a.z)));
+        if (hit<limit && min(b.x,min(b.y,b.z))>=hit) return 0.0;
+    }
+    return 1.0;
+}
+float3 WorldPosition(float3 surfacePoint)
+{
+    float4 p=float4(surfacePoint,1.0);
+    return float3(dot(p,ShadowX),dot(p,ShadowY),dot(p,ShadowZ));
+}
+float ShadowVisibility(float3 world, float3 light, float limit, float softness)
+{
+    int samples=softness>0.0 ? 5 : 1;
+    float3 right=UnitVector(cross(light,abs(light.y)<0.98 ? float3(0.0,1.0,0.0) : float3(1.0,0.0,0.0)))*softness;
+    float3 up=cross(light,right);
+    float visibility=0.0;
+    for (int sample=0;sample<samples;sample++) {
+        float3 direction=light;
+        if (sample==1) direction=UnitVector(light+right);
+        else if (sample==2) direction=UnitVector(light-right);
+        else if (sample==3) direction=UnitVector(light+up);
+        else if (sample==4) direction=UnitVector(light-up);
+        visibility+=ShadowRay(world,direction,limit);
+    }
+    return visibility/float(samples);
+}
+float PrimaryShadow(float3 surfacePoint, float3 localOffset)
+{
+    float3 offset=float3(dot(localOffset,ReflectionX.xyz),dot(localOffset,EnvironmentUp.xyz),dot(localOffset,ReflectionZ.xyz));
+    float limit=SpotSettings.x>2.5 ? 1.0e20 : length(offset);
+    float3 light=SpotSettings.x>2.5 ? ShadowSettings.xyz : UnitVector(offset);
+    return ShadowVisibility(WorldPosition(surfacePoint),light,limit,ShadowOptions.y);
+}
+float2 MaterialFactors(float2 uv)
+{
+    float2 factors=PbrMaterial.yz;
+    if (GltfMaps.x>0.5) {
+        float4 packed=MetallicRoughnessMap.Sample(DiffuseSampler,uv);
+        factors*=float2(packed.b,packed.g);
+    }
+    return factors;
+}
+float3 PbrColor(float3 base, float3 n, float3 l, float3 v, float strength, float2 uv)
+{
+    float3 albedo = pow(saturate(base),float3(2.2,2.2,2.2));
+    float3 h = UnitVector(l+v);
+    float nl = saturate(dot(n,l));
+    float nv = max(0.0001,saturate(dot(n,v)));
+    float nh = saturate(dot(n,h));
+    float hv = saturate(dot(h,v));
+    float2 factors=MaterialFactors(uv);
+    float rough = max(0.045,factors.y);
+    float alpha = rough*rough;
+    float a2 = alpha*alpha;
+    float denominator = nh*nh*(a2-1.0)+1.0;
+    float distribution = a2/max(0.000001,3.14159265*denominator*denominator);
+    float k = (rough+1.0)*(rough+1.0)*0.125;
+    float geometry = (nl/(nl*(1.0-k)+k))*(nv/(nv*(1.0-k)+k));
+    float3 fresnel = lerp(float3(0.04,0.04,0.04),albedo,factors.x);
+    fresnel += (1.0-fresnel)*pow(1.0-hv,5.0);
+    float3 specular = fresnel*(distribution*geometry/max(0.0001,4.0*nl*nv));
+    float3 diffuse = (1.0-fresnel)*(1.0-factors.x)*albedo/3.14159265;
+    float ao=1.0;
+    if (GltfMaps.y>0.5) ao=lerp(1.0,OcclusionMap.Sample(DiffuseSampler,uv).r,GltfMaps.w);
+    float3 color = (diffuse+specular)*SpotColor.rgb*(nl*strength) +
+                   albedo*(SpotColor.a*ao+PbrMaterial.w);
+    return pow(saturate(color),float3(1.0/2.2,1.0/2.2,1.0/2.2));
+}
+float4 PSLit(PixelVertex input)
 {
     if (ClipSettings.x > 0.5 && dot(float4(input.localPos,1.0),ClipPlane) < 0.0)
         discard;
@@ -4663,17 +4991,128 @@ float4 PSMain(PixelVertex input) : TARGET
         baseColor = input.color * Tint * Diffuse.Sample(DiffuseSampler, uv);
     else
         baseColor = input.color * Tint;
-    if (SpotSettings.x < 0.5 || TextureMode.z > 0.5)
+    if (TextureMode.z > 0.5)
         return baseColor;
+    if (PbrMaterial.x > 0.5) {
+        float3 surface = input.localPos * ObjectScale.xyz;
+        float3 view = UnitVector(PbrEye.xyz - surface);
+        float3 normal = UnitVector(cross(ddx(surface),ddy(surface)));
+        if (dot(normal,view)<0.0) normal=-normal;
+        normal=MappedNormal(normal,surface,input.uv);
+        float3 offset = (SpotOrigin.xyz-input.localPos)*ObjectScale.xyz;
+        float3 light = SpotSettings.x>2.5 ? -SpotDirection.xyz : UnitVector(offset);
+        float attenuation = saturate(1.0-length(offset)/SpotSettings.z);
+        float cone = SpotSettings.x<1.5 ? saturate((dot(-light,SpotDirection.xyz)-SpotSettings.y) /
+                     max(0.0001,1.0-SpotSettings.y)) : 1.0;
+        float strength = SpotSettings.x<0.5 ? 0.0 : SpotSettings.w;
+        if (SpotSettings.x<2.5) strength *= cone*cone*attenuation*attenuation;
+        if (ShadowSettings.w>0.0 && ExtraLightCount.y<0.5 && strength>0.0) strength *= PrimaryShadow(input.localPos,offset);
+        baseColor=Tint;
+        if (TextureMode.x>0.5) baseColor *= Diffuse.Sample(DiffuseSampler,uv);
+        baseColor.rgb=PbrColor(baseColor.rgb,normal,light,view,strength,uv);
+        return baseColor;
+    }
+    if (SpotSettings.x < 0.5) return baseColor;
+    if (SpotSettings.x > 2.5) {
+        float3 surface = input.localPos * ObjectScale.xyz;
+        float3 normal = cross(ddx(surface), ddy(surface));
+        normal /= max(length(normal), 0.000001);
+        if (dot(normal, SpotOrigin.xyz * ObjectScale.xyz - surface) < 0.0)
+            normal = -normal;
+        normal=MappedNormal(normal,surface,input.uv);
+        float diffuse = saturate(dot(normal, -SpotDirection.xyz)) * SpotSettings.w;
+        if (ShadowSettings.w>0.0 && ExtraLightCount.y<0.5 && diffuse>0.0) diffuse *= PrimaryShadow(input.localPos,float3(0.0,0.0,0.0));
+        baseColor = Tint;
+        if (TextureMode.x > 0.5)
+            baseColor *= Diffuse.Sample(DiffuseSampler, uv);
+        baseColor.rgb *= SpotColor.a + SpotColor.rgb * diffuse;
+        return baseColor;
+    }
     float3 offset = (input.localPos - SpotOrigin.xyz) * ObjectScale.xyz;
     float distanceFromLight = length(offset);
     float3 directionToPixel = offset / max(distanceFromLight, 0.0001);
-    float cone = saturate((dot(directionToPixel, SpotDirection.xyz) - SpotSettings.y) /
+    float cone = (SpotSettings.x > 1.5) ? 1.0 : saturate((dot(directionToPixel, SpotDirection.xyz) - SpotSettings.y) /
                           max(0.0001, 1.0 - SpotSettings.y));
     float falloff = saturate(1.0 - distanceFromLight / SpotSettings.z);
     float brightness = cone * cone * falloff * falloff * SpotSettings.w;
+    if (ShadowSettings.w>0.0 && ExtraLightCount.y<0.5 && brightness>0.0) brightness*=PrimaryShadow(input.localPos,-offset);
+    if (NormalSettings.x>0.0) {
+        float3 surface=input.localPos*ObjectScale.xyz;
+        float3 normal=UnitVector(cross(ddx(surface),ddy(surface)));
+        if (dot(normal,-directionToPixel)<0.0) normal=-normal;
+        brightness*=saturate(dot(MappedNormal(normal,surface,input.uv),-directionToPixel));
+    }
     baseColor.rgb *= SpotColor.rgb * brightness + SpotColor.a;
     return baseColor;
+}
+float4 PSMain(PixelVertex input) : TARGET
+{
+    float4 color=PSLit(input);
+    if (ExtraLightCount.x>0.0 && SpotSettings.x<0.5 && PbrMaterial.x<0.5 && TextureMode.z<0.5)
+        color.rgb*=0.22;
+    if (GltfAlpha.x>0.5 && GltfAlpha.x<1.5) color.a=1.0;
+    if (GltfAlpha.x>1.5) {
+        if (color.a<GltfAlpha.y) discard;
+        color.a=1.0;
+    }
+    if (TextureMode.w>0.5 && color.a<0.001) discard;
+    if (TextureMode.z<0.5 && GltfEmission.a>0.0) {
+        float3 emission=GltfEmission.rgb;
+        if (GltfMaps.z>0.5) emission*=pow(EmissionMap.Sample(DiffuseSampler,input.uv).rgb,float3(2.2,2.2,2.2));
+        color.rgb+=pow(max(emission,float3(0.0,0.0,0.0)),float3(1.0/2.2,1.0/2.2,1.0/2.2));
+    }
+    if (ExtraLightCount.x>0.0 && TextureMode.z<0.5) {
+        float3 surface=input.localPos*ObjectScale.xyz;
+        float3 normal=UnitVector(cross(ddx(surface),ddy(surface)));
+        if (dot(normal,PbrEye.xyz-surface)<0.0) normal=-normal;
+        normal=MappedNormal(normal,surface,input.uv);
+        normal=float3(dot(normal,ReflectionX.xyz),dot(normal,EnvironmentUp.xyz),dot(normal,ReflectionZ.xyz));
+        float3 world=WorldPosition(input.localPos);
+        float3 base=Tint.rgb;
+        if (TextureMode.x>0.5) base*=Diffuse.Sample(DiffuseSampler,input.uv).rgb;
+        for (int i=0;i<int(ExtraLightCount.x);++i) {
+            float v=(float(i)+0.5)/ExtraLightCount.x;
+            float4 a=ExtraLights.SampleLevel(ShadowSampler,float2(0.125,v),0.0);
+            float4 b=ExtraLights.SampleLevel(ShadowSampler,float2(0.375,v),0.0);
+            float4 c=ExtraLights.SampleLevel(ShadowSampler,float2(0.625,v),0.0);
+            float4 d=ExtraLights.SampleLevel(ShadowSampler,float2(0.875,v),0.0);
+            float3 offset=a.xyz-world;
+            float distanceToLight=length(offset);
+            float3 l=a.w>2.5 ? -b.xyz : UnitVector(offset);
+            float fade=a.w>2.5 ? 1.0 : saturate(1.0-distanceToLight/d.x);
+            float cone=a.w<1.5 ? saturate((dot(-l,b.xyz)-b.w)/max(0.0001,1.0-b.w)) : 1.0;
+            float strength=saturate(dot(normal,l))*fade*fade*cone*cone*c.w;
+            if (d.y>0.5 && ShadowSettings.w>0.0 && strength>0.0)
+                strength*=ShadowVisibility(world,l,a.w>2.5 ? 1.0e20 : distanceToLight,d.z);
+            color.rgb+=base*c.rgb*(strength+d.w);
+        }
+    }
+    if ((SkyLight.a>0.0 || ReflectionSettings.x>0.0) && TextureMode.z<0.5) {
+        float3 surfacePosition=input.localPos*ObjectScale.xyz;
+        float3 normal=UnitVector(cross(ddx(surfacePosition),ddy(surfacePosition)));
+        if (dot(normal,PbrEye.xyz-surfacePosition)<0.0) normal=-normal;
+        normal=MappedNormal(normal,surfacePosition,input.uv);
+        float hemisphere=dot(normal,EnvironmentUp.xyz)*0.5+0.5;
+        float3 tint=lerp(GroundLight.rgb,SkyLight.rgb,saturate(hemisphere));
+        color.rgb=lerp(color.rgb,color.rgb*0.55+Tint.rgb*tint*0.45,SkyLight.a);
+        if (ReflectionSettings.x>0.0) {
+            float3 view=UnitVector(PbrEye.xyz-surfacePosition);
+            float3 reflected=reflect(-view,normal);
+            float3 r=float3(dot(reflected,ReflectionX.xyz),dot(reflected,EnvironmentUp.xyz),dot(reflected,ReflectionZ.xyz));
+            float2 sampleUv=float2(atan2(r.z,r.x)*0.159154943+0.5+ReflectionSettings.y,
+                                    acos(clamp(r.y,-1.0,1.0))*0.318309886);
+            float width=PbrMaterial.z*PbrMaterial.z*0.11;
+            float3 image=ReflectionMap.Sample(ReflectionSampler,sampleUv).rgb*0.40;
+            image+=ReflectionMap.Sample(ReflectionSampler,sampleUv+float2(width,0.0)).rgb*0.15;
+            image+=ReflectionMap.Sample(ReflectionSampler,sampleUv-float2(width,0.0)).rgb*0.15;
+            image+=ReflectionMap.Sample(ReflectionSampler,sampleUv+float2(0.0,width)).rgb*0.15;
+            image+=ReflectionMap.Sample(ReflectionSampler,sampleUv-float2(0.0,width)).rgb*0.15;
+            float metallic=PbrMaterial.x>0.5 ? PbrMaterial.y : 0.0;
+            float fresnel=lerp(lerp(0.12,0.92,metallic),1.0,pow(1.0-saturate(dot(view,normal)),5.0));
+            color.rgb=lerp(color.rgb,image*lerp(float3(1.0,1.0,1.0),Tint.rgb,metallic),ReflectionSettings.x*fresnel);
+        }
+    }
+    return color;
 }
 technique Draw
 {
@@ -4975,7 +5414,7 @@ local function world3d_new_world()
         camera = {x=0, y=0, z=0, yaw=0, pitch=0, roll=0, fov=70, near=0.1, far=1000},
         background = {red=8, green=12, blue=26},
         blur = 0,
-        spotlight = {enabled=0,x=0,y=4,z=0,yaw=0,pitch=-45,
+        spotlight = {type="spot",enabled=0,x=0,y=4,z=0,yaw=0,pitch=-45,
                      angle=60,range=20,intensity=2,ambient=0.35,
                      red=255,green=255,blue=255},
     }
@@ -5149,6 +5588,276 @@ world3d_source_info.update = function(data, settings)
     local world = world3d_worlds[data.name]
     if world then world.width, world.height = data.width, data.height end
 end
+WORLD3D_VISUAL={}
+WORLD3D_VISUAL.blend_bounds=setmetatable({},{__mode="k"})
+WORLD3D_VISUAL.light_fields={"enabled","x","y","z","yaw","pitch","angle","range","intensity","ambient",
+                             "red","green","blue","shadow","softness"}
+WORLD3D_VISUAL.fields={"pbr","metallic","roughness","emission","cast_shadow"}
+WORLD3D_VISUAL.environment_fields={"intensity","sky_red","sky_green","sky_blue","ground_red","ground_green","ground_blue"}
+WORLD3D_VISUAL.environment_defaults={intensity=0,sky_red=135,sky_green=183,sky_blue=255,ground_red=92,ground_green=78,ground_blue=60,
+                                     reflectivity=1,rotation=0}
+function WORLD3D_VISUAL.axes(object)
+    local pitch,yaw,roll=math.rad(object.pitch),math.rad(object.yaw),math.rad(object.roll)
+    local sp,cp,sy,cy,sr,cr=math.sin(pitch),math.cos(pitch),math.sin(yaw),math.cos(yaw),math.sin(roll),math.cos(roll)
+    return {cr*cy,sr*cy,-sy},
+           {cr*sy*sp-sr*cp,sr*sy*sp+cr*cp,cy*sp},
+           {cr*sy*cp+sr*sp,sr*sy*cp-cr*sp,cy*cp}
+end
+function WORLD3D_VISUAL.blend_center(object)
+    if not object.vertices or #object.vertices==0 then return 0,0,0 end
+    local bounds=WORLD3D_VISUAL.blend_bounds[object]
+    if not bounds or bounds.vertices~=object.vertices or bounds.version~=object.geometry_version then
+        local a,b,c=math.huge,math.huge,math.huge
+        local A,B,C=-a,-b,-c
+        for _,v in ipairs(object.vertices) do
+            a,b,c=math.min(a,v[1]),math.min(b,v[2]),math.min(c,v[3])
+            A,B,C=math.max(A,v[1]),math.max(B,v[2]),math.max(C,v[3])
+        end
+        bounds={vertices=object.vertices,version=object.geometry_version,x=(a+A)/2,y=(b+B)/2,z=(c+C)/2}
+        WORLD3D_VISUAL.blend_bounds[object]=bounds
+    end
+    return bounds.x,bounds.y,bounds.z
+end
+function WORLD3D_VISUAL.draw_order(world,camera)
+    if not world._transparent then return world.order end
+    local opaque,transparent={},{}
+    local yaw,pitch=math.rad(camera.yaw),math.rad(camera.pitch)
+    local x,y,z=-math.sin(yaw)*math.cos(pitch),math.sin(pitch),-math.cos(yaw)*math.cos(pitch)
+    for index,name in ipairs(world.order) do
+        local object=world.objects[name]
+        if object and object.opacity~=nil then
+            local depth=x*object.x+y*object.y+z*object.z
+            if object.vertices and #object.vertices>0 then
+                local bx,by,bz=WORLD3D_VISUAL.blend_center(object)
+                local right,up,back=WORLD3D_VISUAL.axes(object)
+                depth=depth+(x*right[1]+y*right[2]+z*right[3])*bx*object.width+
+                    (x*up[1]+y*up[2]+z*up[3])*by*object.height+
+                    (x*back[1]+y*back[2]+z*back[3])*bz*object.depth
+            end
+            transparent[#transparent+1]={name=name,depth=depth,index=index}
+        else opaque[#opaque+1]=name end
+    end
+    table.sort(transparent,function(a,b) return a.depth>b.depth or a.depth==b.depth and a.index<b.index end)
+    for _,item in ipairs(transparent) do opaque[#opaque+1]=item.name end
+    return opaque
+end
+function WORLD3D_VISUAL.named_lights(world)
+    local names,values,shadow={}, {}, false
+    for name,light in pairs(world.lights or {}) do
+        if light.enabled==1 then names[#names+1]=name end
+    end
+    table.sort(names)
+    for _,name in ipairs(names) do
+        local l=world.lights[name]
+        local yaw,pitch=math.rad(l.yaw),math.rad(l.pitch)
+        local row={l.x,l.y,l.z,l.type=="directional" and 3 or l.type=="point" and 2 or 1,
+            -math.sin(yaw)*math.cos(pitch),math.sin(pitch),-math.cos(yaw)*math.cos(pitch),math.cos(math.rad(l.angle/2)),
+            l.red/255,l.green/255,l.blue/255,l.intensity,l.range,l.shadow or 0,
+            math.tan(math.rad(l.softness or 0)),l.ambient}
+        shadow=shadow or row[14]==1
+        for i=1,#row do values[#values+1]=row[i] end
+    end
+    return values,shadow
+end
+function WORLD3D_VISUAL.light_texture(graphics,data,world)
+    if data.extra_light_world==world and data.extra_light_revision==world.lights_revision then
+        return data.extra_light_count or 0,data.extra_light_shadows
+    end
+    local values,shadow=WORLD3D_VISUAL.named_lights(world)
+    local count=#values/16
+    if data.extra_light_texture and data.extra_light_count~=count then
+        graphics.gs_texture_destroy(data.extra_light_texture)
+        data.extra_light_texture=nil
+    end
+    if count>0 then
+        data.extra_light_texture=data.extra_light_texture or graphics.gs_texture_create(4,count,10,1,nil,2)
+        if not data.extra_light_texture then return 0,false end
+        local pixels=ffi.new("float[?]",#values,values)
+        graphics.gs_texture_set_image(data.extra_light_texture,ffi.cast("const unsigned char *",pixels),64,false)
+    end
+    data.extra_light_world,data.extra_light_revision=world,world.lights_revision
+    data.extra_light_count,data.extra_light_shadows=count,shadow
+    return count,shadow
+end
+function WORLD3D_VISUAL.reflection_texture(graphics,data,environment)
+    local path=environment and environment.texture_path
+    if path~=data.reflection_path then
+        if data.reflection_texture then graphics.gs_texture_destroy(data.reflection_texture) end
+        data.reflection_path,data.reflection_texture=path,nil
+        if path then data.reflection_texture=graphics.gs_texture_create_from_file(path) end
+    end
+    return data.reflection_texture
+end
+function WORLD3D_VISUAL.normal_texture(graphics,data,object)
+    local key=object.normal_path or object.normal_bytes
+    if not key or not object.uvs or object.normal_scale==0 then return end
+    local normal=data.normal_cache[key]
+    if normal==nil then
+        normal=world3d_load_texture(graphics,{texture_path=object.normal_path,texture_bytes=object.normal_bytes,
+                                             texture_mime=object.normal_mime}) or false
+        data.normal_cache[key]=normal
+    end
+    if normal then return normal end
+end
+function WORLD3D_VISUAL.material_texture(graphics,data,source)
+    if not source then return end
+    local key=source.texture_path or source.texture_bytes
+    if not key then return end
+    data.material_cache=data.material_cache or {}
+    local cached=data.material_cache[key]
+    if cached==nil then
+        cached=world3d_load_texture(graphics,source) or false
+        data.material_cache[key]=cached
+    end
+    return cached or nil
+end
+-- Geometry-local, stackless BVH. Bounds precede their subtree; skip is the
+-- next local record (one based). Four-triangle leaves keep texture traffic low.
+function WORLD3D_VISUAL.shadow_bvh(vertices,triangles)
+    local items,records={},{}
+    for i=1,#triangles,3 do
+        local a,b,c=vertices[triangles[i]],vertices[triangles[i+1]],vertices[triangles[i+2]]
+        items[#items+1]={a,b,c,(a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3,(a[3]+b[3]+c[3])/3}
+    end
+    local function build(first,last)
+        local lo,hi={math.huge,math.huge,math.huge},{-math.huge,-math.huge,-math.huge}
+        for i=first,last do for j=1,3 do for axis=1,3 do
+            local v=items[i][j][axis];lo[axis]=math.min(lo[axis],v);hi[axis]=math.max(hi[axis],v)
+        end end end
+        local node={lo[1],lo[2],lo[3],-1,hi[1],hi[2],hi[3],0,0,0,0,0}
+        records[#records+1]=node
+        if last-first<4 then
+            for i=first,last do
+                local a,b,c=items[i][1],items[i][2],items[i][3]
+                records[#records+1]={a[1],a[2],a[3],0,b[1],b[2],b[3],0,c[1],c[2],c[3],0}
+            end
+        else
+            local axis=1
+            for j=2,3 do if hi[j]-lo[j]>hi[axis]-lo[axis] then axis=j end end
+            local sorted={}
+            for i=first,last do sorted[#sorted+1]=items[i] end
+            table.sort(sorted,function(a,b) return a[axis+3]<b[axis+3] end)
+            for i=first,last do items[i]=sorted[i-first+1] end
+            local middle=math.floor((first+last)/2)
+            build(first,middle);build(middle+1,last)
+        end
+        node[8]=#records+1
+    end
+    if #items>0 then build(1,#items) end
+    return records
+end
+function WORLD3D_VISUAL.shadow_records(cache,name,object)
+    local entry=cache[name] or {};cache[name]=entry
+    local geometry_changed=entry.vertices~=object.vertices or entry.triangles~=object.triangles or
+        entry.version~=object.geometry_version or entry.kind~=object.kind
+    local pose={object.x,object.y,object.z,object.yaw,object.pitch,object.roll,object.width,object.height,object.depth}
+    local changed=geometry_changed or not entry.pose
+    if not changed then for i=1,9 do if entry.pose[i]~=pose[i] then changed=true;break end end end
+    if not changed then return entry.records end
+    if geometry_changed then
+        entry.vertices,entry.triangles,entry.version,entry.kind=object.vertices,object.triangles,object.geometry_version,object.kind
+        entry.tree=object.kind~="box" and WORLD3D_VISUAL.shadow_bvh(object.vertices,object.triangles) or nil
+    end
+    local right,up,back=WORLD3D_VISUAL.axes(object)
+    local function point(x,y,z)
+        x,y,z=x*object.width,y*object.height,z*object.depth
+        return object.x+right[1]*x+up[1]*y+back[1]*z,
+            object.y+right[2]*x+up[2]*y+back[2]*z,object.z+right[3]*x+up[3]*y+back[3]*z
+    end
+    local records={}
+    if object.kind=="box" then
+        local row={}
+        for n,axis in ipairs({right,up,back}) do
+            local size=n==1 and object.width or n==2 and object.height or object.depth
+            local x,y,z=axis[1]/size,axis[2]/size,axis[3]/size
+            row[#row+1]=x;row[#row+1]=y;row[#row+1]=z;row[#row+1]=-(x*object.x+y*object.y+z*object.z)
+        end
+        records[1]=row
+    else
+        for _,row in ipairs(entry.tree) do
+            local out={}
+            if row[4]<0 then
+                local lo,hi={math.huge,math.huge,math.huge},{-math.huge,-math.huge,-math.huge}
+                for ix=0,1 do for iy=0,1 do for iz=0,1 do
+                    local p={point(row[1+ix*4],row[2+iy*4],row[3+iz*4])}
+                    for j=1,3 do lo[j]=math.min(lo[j],p[j]);hi[j]=math.max(hi[j],p[j]) end
+                end end end
+                for j=1,3 do
+                    local pad=0.00001+math.max(math.abs(lo[j]),math.abs(hi[j]))*0.000001
+                    lo[j],hi[j]=lo[j]-pad,hi[j]+pad
+                end
+                out={lo[1],lo[2],lo[3],-1,hi[1],hi[2],hi[3],row[8],0,0,0,0}
+            else
+                for i=1,9,4 do out[i],out[i+1],out[i+2]=point(row[i],row[i+1],row[i+2]);out[i+3]=0 end
+            end
+            records[#records+1]=out
+        end
+    end
+    entry.records,entry.pose=records,pose
+    return records
+end
+function WORLD3D_VISUAL.shadow_texture(graphics,data,world,enabled)
+    if enabled and data.shadow_texture and data.shadow_world==world and data.shadow_version==world.version then return data.shadow_count end
+    if data.shadow_cache_world~=world then data.shadow_cache_world,data.shadow_mesh_cache=world,{} end
+    local cache=data.shadow_mesh_cache
+    local boxes,meshes,live={},{},{}
+    if enabled then for _,name in ipairs(world.order) do
+        local obj=world.objects[name]
+        if obj and obj._mesh_packets then local previous=data.mesh_cache and data.mesh_cache[name];obj=previous and previous.object or obj._mesh_previous end
+        if obj and not obj.gpu_particles and obj.cast_shadow==1 and obj.visible~=0 and obj.opacity==nil and
+           (not world.hierarchy or WORLD3D_PARENTING.visible(world,name,obj)) and
+           (obj.kind=="box" or obj.triangles and not obj.instances) then
+            live[name]=true
+            local records=WORLD3D_VISUAL.shadow_records(cache,name,obj)
+            local target=obj.kind=="box" and boxes or meshes;target[#target+1]=records
+        end
+    end end
+    for name in pairs(cache) do if not live[name] then cache[name]=nil end end
+    local groups={}
+    for _,group in ipairs(boxes) do groups[#groups+1]=group end
+    for _,group in ipairs(meshes) do groups[#groups+1]=group end
+    local same=data.shadow_signature and #data.shadow_signature==#groups
+    if same then for i,group in ipairs(groups) do if data.shadow_signature[i]~=group then same=false;break end end end
+    if same and data.shadow_texture then data.shadow_world,data.shadow_version=world,world.version;return data.shadow_count end
+    local count=0
+    for _,group in ipairs(groups) do count=count+#group end
+    data.shadow_boxes=#boxes
+    if data.shadow_count~=count then
+        if data.shadow_texture then graphics.gs_texture_destroy(data.shadow_texture) end
+        data.shadow_texture,data.shadow_pixels,data.shadow_upload=nil,nil,nil
+        data.shadow_count=count
+    end
+    if count==0 then
+        data.shadow_signature,data.shadow_world,data.shadow_version=groups,world,world.version
+        return 0
+    end
+    local columns=math.ceil(count/4096)
+    local rows=math.ceil(count/columns)
+    local stride=48*columns
+    if not data.shadow_texture then
+        data.shadow_texture=graphics.gs_texture_create(3*columns,rows,10,1,nil,2) -- GS_RGBA32F
+        if not data.shadow_texture then return 0 end
+        data.shadow_pixels=ffi.new("float[?]",12*columns*rows)
+    end
+    data.shadow_columns,data.shadow_rows=columns,rows
+    local pixels=data.shadow_pixels
+    local offset=0
+    for _,group in ipairs(groups) do
+        local base=offset/12
+        for _,row in ipairs(group) do
+            for j=1,12 do pixels[offset+j-1]=row[j] end
+            if row[4]<0 then pixels[offset+7]=base+row[8]-1 end
+            offset=offset+12
+        end
+    end
+    local payload=ffi.string(pixels,stride*rows)
+    if data.shadow_upload~=payload then
+        graphics.gs_texture_set_image(data.shadow_texture,ffi.cast("const unsigned char *",pixels),stride,false)
+        data.shadow_upload=payload
+    end
+    data.shadow_world,data.shadow_version,data.shadow_signature=world,world.version,groups
+    return count
+end
 world3d_source_info.video_render = function(data)
     local world = data._view_world or world3d_worlds[data.name]
     if not world then return end
@@ -5179,6 +5888,14 @@ world3d_source_info.video_render = function(data)
             data.object_scale_param = graphics.gs_effect_get_param_by_name(data.effect,"ObjectScale")
             data.clip_plane_param = graphics.gs_effect_get_param_by_name(data.effect,"ClipPlane")
             data.clip_settings_param = graphics.gs_effect_get_param_by_name(data.effect,"ClipSettings")
+            data.visual_params={}
+            for _,name in ipairs({"PbrMaterial","PbrEye","ShadowSettings","ShadowX","ShadowY","ShadowZ",
+                                  "ShadowBoxes","ShadowOptions","NormalMap","NormalSettings","ParticleClock","ParticleMotion",
+                                  "SkyLight","GroundLight","EnvironmentUp","ReflectionMap","ReflectionSettings","ReflectionX","ReflectionZ",
+                                  "ExtraLightCount","ExtraLights","GltfAlpha","GltfEmission","GltfMaps",
+                                  "MetallicRoughnessMap","OcclusionMap","EmissionMap"}) do
+                data.visual_params[name]=graphics.gs_effect_get_param_by_name(data.effect,name)
+            end
         end
     end
     if not data.effect then return end
@@ -5187,6 +5904,10 @@ world3d_source_info.video_render = function(data)
     if not data.texrender then data.texrender = graphics.gs_texrender_create(3, 2) end
     if not data.texrender then return end
     if data.mesh_world_ref ~= world then
+        for _,texture in pairs(data.material_cache or {}) do
+            if texture then graphics.gs_texture_destroy(texture) end
+        end
+        data.material_cache,data.material_version={},nil
         world3d_mesh_spares_clear(graphics,data)
         for _, cached in pairs(data.mesh_cache or {}) do
             world3d_mesh_release(graphics,cached)
@@ -5201,7 +5922,39 @@ world3d_source_info.video_render = function(data)
         end
         data.texture_cache={}
         data.texture_pool={}
+        for _,texture in pairs(data.normal_cache or {}) do
+            if texture then graphics.gs_texture_destroy(texture) end
+        end
+        data.normal_cache={}
+        data.normal_version=nil
     end
+    if data.material_version~=world.version and next(data.material_cache or {}) then
+        local live={}
+        for _,object in pairs(world.objects) do
+            for _,map in pairs(object.gltf_maps or {}) do live[map.texture_path or map.texture_bytes]=true end
+        end
+        for key,texture in pairs(data.material_cache) do
+            if not live[key] then
+                if texture then graphics.gs_texture_destroy(texture) end
+                data.material_cache[key]=nil
+            end
+        end
+        data.material_version=world.version
+    end
+    if data.normal_version~=world.version and next(data.normal_cache) then
+        local live={}
+        for _,object in pairs(world.objects) do
+            local key=object.normal_path or object.normal_bytes
+            if key then live[key]=true end
+        end
+        for key,texture in pairs(data.normal_cache) do
+            if not live[key] then
+                if texture then graphics.gs_texture_destroy(texture) end
+                data.normal_cache[key]=nil
+            end
+        end
+    end
+    data.normal_version=world.version
     for name, cached in pairs(data.mesh_cache) do
         local object = world.objects[name]
         if not object or object.kind ~= "mesh" or
@@ -5228,8 +5981,20 @@ world3d_source_info.video_render = function(data)
             data.texture_cache[name]=nil
         end
     end
-    if data.world_ref ~= world or data.rendered_version ~= world.version or
+    local particle_now
+    if world.has_gpu_particles then
+        local now=engine_tick_now_ms()
+        for _,object in pairs(world.objects) do
+            local particle=object.gpu_particles
+            if particle and particle.started and (particle.loop==1 or now-particle.started<=1600*particle.lifetime) then
+                particle_now=now
+                break
+            end
+        end
+    end
+    if particle_now or data.last_particle_frame or data.world_ref ~= world or data.rendered_version ~= world.version or
        data.rendered_width ~= data.width or data.rendered_height ~= data.height then
+        data.last_particle_frame=particle_now~=nil
         graphics.gs_texrender_reset(data.texrender)
         if graphics.gs_texrender_begin(data.texrender, data.width, data.height) then
             local old_cull = graphics.gs_get_cull_mode()
@@ -5272,22 +6037,60 @@ world3d_source_info.video_render = function(data)
                 set_spot(data.spot_color_param,
                     (light.red or 255)/255,(light.green or 255)/255,
                     (light.blue or 255)/255,light.ambient or 0.35)
-                set_spot(data.spot_settings_param,light.enabled or 0,
+                local directional=light.type=="directional"
+                local visual=data.visual_params or {}
+                local extra_count,extra_shadows=0,false
+                if visual.ExtraLights then extra_count,extra_shadows=WORLD3D_VISUAL.light_texture(graphics,data,world) end
+                local primary_shadows=light.enabled==1 and light.shadow==1
+                local shadows=0
+                if visual.ShadowBoxes and (data.shadow_texture or primary_shadows or extra_shadows) then
+                    shadows=WORLD3D_VISUAL.shadow_texture(graphics,data,world,primary_shadows or extra_shadows)
+                end
+                set_spot(visual.ExtraLightCount,extra_count,primary_shadows and 0 or 1,0,0)
+                set_spot(visual.ShadowSettings,-lx,-ly,-lz,shadows)
+                set_spot(visual.ShadowOptions,data.shadow_boxes or 0,math.tan(math.rad(light.softness or 0)),
+                         data.shadow_columns or 1,data.shadow_rows or 1)
+                set_spot(visual.PbrEye,0,0,0,0)
+                local environment=world.environment
+                local reflection=WORLD3D_VISUAL.reflection_texture(graphics,data,environment)
+                set_spot(visual.ReflectionSettings,reflection and (environment.reflectivity or 1) or 0,
+                         environment and (environment.rotation or 0)/360 or 0,0,0)
+                set_spot(visual.ReflectionX,1,0,0,0)
+                set_spot(visual.ReflectionZ,0,0,1,0)
+                set_spot(visual.SkyLight,environment and environment.sky_red/255 or 0,environment and environment.sky_green/255 or 0,
+                         environment and environment.sky_blue/255 or 0,environment and environment.intensity or 0)
+                set_spot(visual.GroundLight,environment and environment.ground_red/255 or 0,environment and environment.ground_green/255 or 0,
+                         environment and environment.ground_blue/255 or 0,0)
+                set_spot(visual.EnvironmentUp,0,1,0,0)
+                set_spot(visual.ShadowX,1,0,0,0)
+                set_spot(visual.ShadowY,0,1,0,0)
+                set_spot(visual.ShadowZ,0,0,1,0)
+                set_spot(data.spot_settings_param,light.enabled==1 and (directional and 3 or light.type=="point" and 2 or 1) or 0,
                     math.cos(math.rad((light.angle or 60)*0.5)),
                     light.range or 20,light.intensity or 2)
                 set_spot(data.spot_origin_param,0,0,0,0)
                 set_spot(data.spot_direction_param,0,-1,0,0)
                 set_spot(data.clip_settings_param,camera.clip_enabled or 0,0,0,0)
                 local drawn_instances={}
+                local last_pbr,last_metal,last_rough,last_emission
+                local last_normal_scale,last_particle
                 data.instance_draws,data.instanced_objects=0,0
-                for object_index, name in ipairs(world.order) do
+                local ordered=WORLD3D_VISUAL.draw_order(world,camera)
+                local blending=false
+                for object_index, name in ipairs(ordered) do
                     local box = world.objects[name]
                     -- Draw the complete previous object while a replacement uploads.
                     if box and box._mesh_packets then
                         local cached=data.mesh_cache[name]
                         box=cached and cached.object or box._mesh_previous
                     end
-                    if box and box.visible~=0 and not drawn_instances[name] and not (data._view_pass and box.view) then
+                    if box and box.visible~=0 and box.opacity~=0 and (not world.hierarchy or WORLD3D_PARENTING.visible(world,name,box)) and not drawn_instances[name] and not (data._view_pass and box.view) then
+                        local transparent=box.opacity~=nil
+                        if transparent~=blending then
+                            graphics.gs_enable_blending(transparent)
+                            if transparent then graphics.gs_blend_function_separate(4,5,1,5) end
+                            blending=transparent
+                        end
                         local buffer, vertex_count = data.cube, 36
                         if box.kind == "mesh" then
                             local cached = data.mesh_cache[name]
@@ -5303,14 +6106,17 @@ world3d_source_info.video_render = function(data)
                             buffer, vertex_count = cached.buffer, cached.count
                         end
                         local instances,instance_names,native
-                        if box.kind=="mesh" and not box._mesh_packets and not box.view then
+                        if box.kind=="mesh" and not transparent and not environment and not box.gpu_particles and not box.normal_path and not box.normal_bytes and
+                           not box._mesh_packets and not box.view and box.pbr~=1 and
+                           not box.gltf_maps and not box.gltf_alpha and extra_count==0 and not (directional and light.enabled==1) then
                             -- Consecutive copies preserve opaque equal-depth draw
                             -- ordering. A different material/geometry ends a group.
-                            for index=object_index+1,math.min(#world.order,object_index+255) do
-                                local other_name=world.order[index]
+                            for index=object_index+1,math.min(#ordered,object_index+255) do
+                                local other_name=ordered[index]
                                 local other=world.objects[other_name]
-                                if not other or other.visible==0 or other._mesh_packets or other.view or
-                                   other.kind~="mesh" or other.vertices~=box.vertices or
+                                if not other or other.visible==0 or (world.hierarchy and not WORLD3D_PARENTING.visible(world,other_name,other)) or other._mesh_packets or other.view or
+                                   other.kind~="mesh" or other.opacity~=nil or other.gltf_alpha or other.gltf_maps or other.gpu_particles or other.normal_path or other.normal_bytes or
+                                   other.pbr==1 or other.vertices~=box.vertices or
                                    other.triangles~=box.triangles or other.uvs~=box.uvs or
                                    other.texture_path~=box.texture_path or other.texture_bytes~=box.texture_bytes or
                                    other.texture_mime~=box.texture_mime then break end
@@ -5351,9 +6157,9 @@ world3d_source_info.video_render = function(data)
                                 set_spot(data.spot_direction_param,lx,ly,lz,0)
                             elseif light.enabled==1 then
                                 local dx,dy,dz=lx,ly,lz
-                                local ox=(light.x or 0)-box.x
-                                local oy=(light.y or 0)-box.y
-                                local oz=(light.z or 0)-box.z
+                                local ox=(directional and camera.x or light.x or 0)-box.x
+                                local oy=(directional and camera.y or light.y or 0)-box.y
+                                local oz=(directional and camera.z or light.z or 0)-box.z
                                 local roll=-math.rad(box.roll)
                                 local cr,sr=math.cos(roll),math.sin(roll)
                                 ox,oy=ox*cr-oy*sr,ox*sr+oy*cr
@@ -5372,11 +6178,34 @@ world3d_source_info.video_render = function(data)
                             end
                             set_spot(data.object_scale_param,
                                 instances and 1 or box.width,instances and 1 or box.height,instances and 1 or box.depth,0)
+                            local pbr,metal,rough,emission=box.pbr or 0,box.metallic or 0,box.roughness or .5,box.emission or 0
+                            if pbr~=last_pbr or metal~=last_metal or rough~=last_rough or emission~=last_emission then
+                                set_spot(visual.PbrMaterial,pbr,metal,rough,emission)
+                                last_pbr,last_metal,last_rough,last_emission=pbr,metal,rough,emission
+                            end
+                            if box.pbr==1 or shadows>0 or environment or extra_count>0 then
+                                local right,up,back=WORLD3D_VISUAL.axes(box)
+                                if box.pbr==1 or environment or extra_count>0 then
+                                    local x,y,z=camera.x-box.x,camera.y-box.y,camera.z-box.z
+                                    set_spot(visual.PbrEye,x*right[1]+y*right[2]+z*right[3],
+                                        x*up[1]+y*up[2]+z*up[3],x*back[1]+y*back[2]+z*back[3],0)
+                                end
+                                if environment or shadows>0 or extra_count>0 then set_spot(visual.EnvironmentUp,right[2],up[2],back[2],0) end
+                                if reflection or shadows>0 or extra_count>0 then
+                                    set_spot(visual.ReflectionX,right[1],up[1],back[1],0)
+                                    set_spot(visual.ReflectionZ,right[3],up[3],back[3],0)
+                                end
+                                if shadows>0 or extra_count>0 then
+                                    set_spot(visual.ShadowX,right[1]*box.width,up[1]*box.height,back[1]*box.depth,box.x)
+                                    set_spot(visual.ShadowY,right[2]*box.width,up[2]*box.height,back[2]*box.depth,box.y)
+                                    set_spot(visual.ShadowZ,right[3]*box.width,up[3]*box.height,back[3]*box.depth,box.z)
+                                end
+                            end
                             set_spot(data.clip_plane_param,world3d_object_clip(camera,box,instances~=nil))
                             if data.tint_param ~= nil then
                                 local tint = data.tint_vec
                                 tint[0].x, tint[0].y = instances and 1 or box.red / 255, instances and 1 or box.green / 255
-                                tint[0].z, tint[0].w = instances and 1 or box.blue / 255, 1
+                                tint[0].z, tint[0].w = instances and 1 or box.blue / 255, box.opacity or box.alpha_factor or 1
                                 graphics.gs_effect_set_vec4(data.tint_param, tint)
                             end
                             local texture
@@ -5414,13 +6243,47 @@ world3d_source_info.video_render = function(data)
                                 mode[0].x=texture and 1 or 0
                                 mode[0].y=box.view and 1 or 0
                                 mode[0].z=(box.view and box.unlit~=0) and 1 or 0
-                                mode[0].w=0
+                                mode[0].w=transparent and 1 or 0
                                 graphics.gs_effect_set_vec4(data.texture_mode_param,mode)
                             end
                             if texture and data.diffuse_param then
                                 graphics.gs_effect_set_texture(data.diffuse_param,texture)
                             end
+                            local normal=(box.normal_path or box.normal_bytes) and WORLD3D_VISUAL.normal_texture(graphics,data,box)
+                            local normal_scale=normal and (box.normal_scale or 1) or 0
+                            if normal_scale~=last_normal_scale then
+                                set_spot(visual.NormalSettings,normal_scale,0,0,0)
+                                last_normal_scale=normal_scale
+                            end
+                            if normal then graphics.gs_effect_set_texture(visual.NormalMap,normal) end
+                            set_spot(visual.GltfAlpha,(box.opacity==nil and box.gltf_alpha) or 0,box.alpha_cutoff or 0,0,0)
+                            local maps=box.gltf_maps
+                            local mr=maps and WORLD3D_VISUAL.material_texture(graphics,data,maps.metallic_roughness)
+                            local ao=maps and WORLD3D_VISUAL.material_texture(graphics,data,maps.occlusion)
+                            local em=maps and WORLD3D_VISUAL.material_texture(graphics,data,maps.emission)
+                            set_spot(visual.GltfMaps,mr and 1 or 0,ao and 1 or 0,em and 1 or 0,box.occlusion_strength or 1)
+                            if mr and visual.MetallicRoughnessMap then graphics.gs_effect_set_texture(visual.MetallicRoughnessMap,mr) end
+                            if ao and visual.OcclusionMap then graphics.gs_effect_set_texture(visual.OcclusionMap,ao) end
+                            if em and visual.EmissionMap then graphics.gs_effect_set_texture(visual.EmissionMap,em) end
+                            local e=box.gltf_emission
+                            set_spot(visual.GltfEmission,e and e[1] or 0,e and e[2] or 0,e and e[3] or 0,e and 1 or 0)
+                            local particle=box.gpu_particles
+                            if particle then
+                                local age=particle.started and ((particle_now or engine_tick_now_ms())-particle.started)/1000 or -1
+                                set_spot(visual.ParticleClock,age,particle.lifetime,particle.loop,particle.size)
+                                set_spot(visual.ParticleMotion,particle.spread,particle.velocity,particle.gravity,0)
+                            elseif last_particle~=false then
+                                set_spot(visual.ParticleClock,0,0,0,0)
+                                set_spot(visual.ParticleMotion,0,0,0,0)
+                            end
+                            last_particle=particle~=nil
                             graphics.gs_load_indexbuffer(nil)
+                            -- OBS clears texture parameters when an effect loop ends.
+                            -- Shared scene textures must be rebound for every object,
+                            -- just like that object's diffuse and material textures.
+                            if extra_count>0 then graphics.gs_effect_set_texture(visual.ExtraLights,data.extra_light_texture) end
+                            if shadows>0 then graphics.gs_effect_set_texture(visual.ShadowBoxes,data.shadow_texture) end
+                            if reflection then graphics.gs_effect_set_texture(visual.ReflectionMap,reflection) end
                             while graphics.gs_effect_loop(data.effect, "Draw") do
                                 local cached=box.kind=="mesh" and data.mesh_cache[name]
                                 if cached and cached.parts then
@@ -5541,10 +6404,19 @@ world3d_source_info.destroy = function(data)
             for _,pooled in pairs(data.texture_pool or {}) do
                 queue_graphics_destroy(graphics, "gs_texture_destroy", pooled.texture)
             end
+            for _,texture in pairs(data.normal_cache or {}) do
+                if texture then queue_graphics_destroy(graphics,"gs_texture_destroy",texture) end
+            end
             queue_graphics_destroy(graphics, "gs_texrender_destroy", data.texrender)
             queue_graphics_destroy(graphics, "gs_vertexbuffer_destroy", data.cube)
             queue_graphics_destroy(graphics, "gs_effect_destroy", data.effect)
             queue_graphics_destroy(graphics, "gs_effect_destroy", data.blur_effect)
+            queue_graphics_destroy(graphics, "gs_texture_destroy", data.shadow_texture)
+            queue_graphics_destroy(graphics, "gs_texture_destroy", data.reflection_texture)
+            queue_graphics_destroy(graphics, "gs_texture_destroy", data.extra_light_texture)
+            for _,texture in pairs(data.material_cache or {}) do
+                if texture then queue_graphics_destroy(graphics, "gs_texture_destroy", texture) end
+            end
         end
     end
     data.mesh_cache = nil
@@ -5552,6 +6424,12 @@ world3d_source_info.destroy = function(data)
     data.mesh_spares = nil
     data.texture_cache = nil
     data.texture_pool = nil
+    data.normal_cache = nil
+    data.material_cache,data.extra_light_texture=nil,nil
+    data.reflection_texture,data.reflection_path=nil,nil
+    data.shadow_texture,data.shadow_pixels,data.shadow_count,data.shadow_upload=nil,nil,nil,nil
+    data.shadow_mesh_cache,data.shadow_signature,data.shadow_cache_world=nil,nil,nil
+    data.shadow_world,data.shadow_version=nil,nil
     data.texrender,data.effect,data.blur_effect,data.cube=nil,nil,nil,nil
     if data._view_pass then return end
     local removed_world = world3d_worlds[data.name]
@@ -5596,7 +6474,10 @@ function world3d_render_views(data,world)
                 data.view_targets[name]=target
             end
             local proxy=target._view_world
-            proxy.objects,proxy.order,proxy.background,proxy.spotlight=world.objects,world.order,world.background,world.spotlight
+            proxy.objects,proxy.order,proxy.background,proxy.spotlight,proxy.hierarchy=
+                world.objects,world.order,world.background,world.spotlight,world.hierarchy
+            proxy.environment,proxy._transparent=world.environment,world._transparent
+            proxy.lights,proxy.lights_revision=world.lights,world.lights_revision
             proxy.version,proxy.camera=world.version,view
             target.width,target.height=view.width,view.height
             world3d_source_info.video_render(target)
@@ -5693,7 +6574,13 @@ local function split_named_attribute_group(raw)
     parts[#parts + 1] = part
     return parts
 end
-local function normalize_graphics_arguments(args, schema_name)
+function allowed_attribute_names(allowed)
+    local names={}
+    for name in pairs(allowed) do names[#names+1]=name end
+    table.sort(names)
+    return table.concat(names,", ")
+end
+local function normalize_graphics_arguments(args, schema_name, check_only)
     local schema = graphics_schemas[schema_name]
     if not schema then return args end
     -- Old positional draw calls are common inside frame loops. Inspect only
@@ -5701,7 +6588,7 @@ local function normalize_graphics_arguments(args, schema_name)
     local first_key = tostring(args[2] or ""):match("^%s*([%a_][%w_]*)%s*:")
     local first_field = first_key and
         (graphics_aliases[first_key:lower()] or first_key:lower())
-    if not first_field or not schema.allowed[first_field] then return args end
+    if not first_field or not schema.allowed[first_field] and not check_only then return args end
     local values = {}
     for i = 2, #args do
         local parts, split_error = split_named_attribute_group(tostring(args[i] or ""))
@@ -5711,7 +6598,20 @@ local function normalize_graphics_arguments(args, schema_name)
             if not key then return nil, "Named arguments cannot be mixed with positional arguments" end
             local field = graphics_aliases[key:lower()] or key:lower()
             if not schema.allowed[field] then
-                return nil, "Unknown attribute '" .. key .. "' for " .. schema_name:gsub("_", " ")
+                local suggestion=""
+                for _,candidate in ipairs(schema.fields) do
+                    if #key==#candidate then
+                        for i=1,#key-1 do
+                            if key:sub(1,i-1)..key:sub(i+1,i+1)..key:sub(i,i)..key:sub(i+2)==candidate then
+                                suggestion=" Did you mean '"..candidate.."'?"
+                                break
+                            end
+                        end
+                    end
+                    if suggestion~="" then break end
+                end
+                return nil, "Unknown attribute '" .. key .. "' for " .. schema_name:gsub("_", " ") .. suggestion ..
+                    ". Allowed attributes: " .. allowed_attribute_names(schema.allowed)
             end
             if values[field] ~= nil then return nil, "Duplicate attribute '" .. field .. "'" end
             if value == "" then return nil, "Attribute '" .. field .. "' needs a value" end
@@ -5877,36 +6777,55 @@ local world3d_allowed = {
           width=true,height=true,enabled=true,offcenter=true,left=true,right=true,top=true,bottom=true,
           clip_enabled=true,clip_x=true,clip_y=true,clip_z=true,clip_d=true},
     use={name=true}, remove={name=true}, clear={}, cancel={name=true},
-    list={into=true}, stats={into=true}, get={name=true,into=true}, bounds={name=true,into=true},
+    list={into=true}, stats={into=true}, ref={name=true,into=true}, get={name=true,into=true}, pose={name=true,into=true},bounds={name=true,into=true},
     snapshot={into=true}, restore={from=true},
     duplicate={name=true,as=true}, rename={name=true,as=true},
+    parent={name=true,parent=true}, unparent={name=true},
     vertex={name=true,index=true,x=true,y=true,z=true,delete=true},
     triangle={name=true,index=true,a=true,b=true,c=true,delete=true},
     edit={name=true,mode=true},
     pick={x=true,y=true,into=true},
+    navmesh={name=true,surfaces=true,slope=true,delete=true},
+    navigate={name=true,start=true,goal=true,into=true},
+    steer={agent=true,target=true,neighbors=true,speed=true,horizon=true,into=true},
+    agent={name=true,mesh=true,goal=true,speed=true,radius=true,offset=true,horizon=true,mode=true,into=true},
+    agents={seconds=true,names=true},
+    particles={name=true,mode=true,count=true,x=true,y=true,z=true,red=true,green=true,blue=true,
+               yaw=true,pitch=true,roll=true,width=true,height=true,depth=true,
+               lifetime=true,size=true,spread=true,velocity=true,gravity=true,loop=true},
     save={path=true,into=true}, load={path=true,into=true}, export={path=true,into=true},
-    import={path=true,name=true,x=true,y=true,z=true,scale=true,into=true},
-    animate={name=true,clip=true,mode=true,loop=true,speed=true,time=true,into=true},
+    import={path=true,name=true,x=true,y=true,z=true,scale=true,yaw=true,pitch=true,roll=true,normal_scale=true,
+            red=true,green=true,blue=true,into=true},
+    animate={name=true,clip=true,mode=true,loop=true,speed=true,time=true,blend=true,into=true,
+             to=true,weight=true,phase=true},
     update={objects=true,camera=true},
     camera={x=true,y=true,z=true,yaw=true,pitch=true,roll=true,fov=true,near=true,far=true,into=true},
-    spotlight={enabled=true,x=true,y=true,z=true,yaw=true,pitch=true,
+    spotlight={name=true,type=true,enabled=true,x=true,y=true,z=true,yaw=true,pitch=true,shadow=true,softness=true,
                angle=true,range=true,intensity=true,ambient=true,
                red=true,green=true,blue=true,into=true},
     background={red=true,green=true,blue=true,into=true},
+    environment={texture=true,clear_texture=true,reflectivity=true,rotation=true},
     blur={amount=true},
     box={name=true,x=true,y=true,z=true,width=true,height=true,depth=true,visible=true,
          yaw=true,pitch=true,roll=true,red=true,green=true,blue=true},
-    set={name=true,x=true,y=true,z=true,width=true,height=true,depth=true,visible=true,
+    set={name=true,x=true,y=true,z=true,width=true,height=true,depth=true,visible=true,normal_scale=true,
          yaw=true,pitch=true,roll=true,red=true,green=true,blue=true},
     mesh={name=true,x=true,y=true,z=true,width=true,height=true,depth=true,visible=true,
           yaw=true,pitch=true,roll=true,red=true,green=true,blue=true,
           vertices=true,triangles=true,uvs=true,texture=true,image=true,mime=true,view=true,unlit=true,
-          async=true,into=true},
+          normal=true,normal_image=true,normal_mime=true,normal_scale=true,async=true,into=true},
     instances={name=true,mesh=true,transforms=true,async=true,into=true},
 }
-local function world3d_parse_fields(args, allowed, action)
+for _,action in ipairs({"box","set","mesh","import"}) do
+    world3d_allowed[action].opacity=true
+    for _,field in ipairs(WORLD3D_VISUAL.fields) do
+        world3d_allowed[action][field]=true
+    end
+end
+for _,field in ipairs(WORLD3D_VISUAL.environment_fields) do world3d_allowed.environment[field]=true end
+local function world3d_parse_fields(args, allowed, action, first)
     local result = {}
-    for i=2,#args do
+    for i=first or 2,#args do
         local parts, split_error = split_named_attribute_group(tostring(args[i]))
         if not parts then return nil, split_error end
         for _, part in ipairs(parts) do
@@ -5916,7 +6835,9 @@ local function world3d_parse_fields(args, allowed, action)
             if action ~= "triangle" or (key ~= "a" and key ~= "b" and key ~= "c") then
                 key = world3d_field_aliases[key] or key
             end
-            if not allowed[key] then return nil, "Unknown field '" .. key .. "'" end
+            if not allowed[key] then
+                return nil, "Unknown field '" .. key .. "'. Allowed fields: " .. allowed_attribute_names(allowed)
+            end
             if result[key] ~= nil then return nil, "Duplicate field '" .. key .. "'" end
             if value == "" then return nil, "Field '" .. key .. "' needs a value" end
             result[key] = value
@@ -5925,15 +6846,17 @@ local function world3d_parse_fields(args, allowed, action)
     return result
 end
 local function world3d_number(ctx, raw, field)
-    local result = evaluate_math(ctx, raw)
+    local result
+    if field=="time" then result=evaluate_time_value(ctx,raw,1000)
+    else result=evaluate_math(ctx,raw) end
     if is_fatal(result) then return nil, tostring(result.msg) end
     result = tonumber(result)
     if not result or result ~= result or result == math.huge or result == -math.huge then
         return nil, "Field '" .. field .. "' must be a finite number"
     end
-    if field == "red" or field == "green" or field == "blue" then
+    if field == "red" or field == "green" or field == "blue" or field:match("^sky_") or field:match("^ground_") then
         if result < 0 or result > 255 then return nil, field .. " must be 0 to 255" end
-    elseif field == "visible" or field == "enabled" then
+    elseif field == "visible" or field == "enabled" or field=="pbr" or field=="shadow" or field=="cast_shadow" then
         if result~=0 and result~=1 then return nil,field .. " must be 0 or 1" end
     elseif field == "width" or field == "height" or field == "depth" then
         if result <= 0 then return nil, field .. " must be above 0" end
@@ -5947,8 +6870,14 @@ local function world3d_number(ctx, raw, field)
         if result <= 0 then return nil,"range must be above 0" end
     elseif field == "intensity" then
         if result < 0 or result > 100 then return nil,"intensity must be 0 to 100" end
-    elseif field == "ambient" then
-        if result < 0 or result > 1 then return nil,"ambient must be 0 to 1" end
+    elseif field=="softness" then
+        if result<0 or result>45 then return nil,"softness must be 0 to 45 degrees" end
+    elseif field == "ambient" or field=="metallic" or field=="roughness" or field=="opacity" or field=="reflectivity" then
+        if result < 0 or result > 1 then return nil,field.." must be 0 to 1" end
+    elseif field=="emission" then
+        if result<0 then return nil,"emission must be nonnegative" end
+    elseif field=="normal_scale" then
+        if result<0 then return nil,"normal_scale must be nonnegative" end
     end
     return result
 end
@@ -6113,8 +7042,8 @@ local function world3d_rotate_z(x,y,z,angle)
     local c,s=math.cos(angle),math.sin(angle)
     return x*c-y*s,x*s+y*c,z
 end
-local function world3d_screen_bounds(world, object)
-    if object.visible==0 then return {found=0} end
+local function world3d_screen_bounds(world, object, name)
+    if not WORLD3D_PARENTING.visible(world,name,object) then return {found=0} end
     local camera=world.camera
     local half_fov=math.tan(math.rad(camera.fov)*0.5)
     local aspect=world.width/world.height
@@ -6219,7 +7148,7 @@ local function world3d_pick(world, px, py)
     for order_index=#world.order,1,-1 do
         local name=world.order[order_index]
         local object=world.objects[name]
-        if object and object.visible~=0 then
+        if object and object.visible~=0 and (not world.hierarchy or WORLD3D_PARENTING.visible(world,name,object)) then
             local ox,oy,oz=camera.x-object.x,camera.y-object.y,camera.z-object.z
             local rx,ry,rz=dx,dy,dz
             ox,oy,oz=world3d_rotate_z(ox,oy,oz,-math.rad(object.roll))
@@ -6404,6 +7333,28 @@ local function world3d_model_text(world)
         spotlight[#spotlight+1]=world3d_text_number(world.spotlight[field])
     end
     lines[#lines+1]=table.concat(spotlight,"\t")
+    if world.spotlight.type~="spot" then lines[#lines+1]="LIGHT_TYPE\t"..world.spotlight.type end
+    if world.spotlight.shadow==1 or world.spotlight.softness then
+        lines[#lines+1]="LIGHT_SHADOW\t"..(world.spotlight.shadow or 0).."\t"..(world.spotlight.softness or 0)
+    end
+    local light_names={}
+    for name in pairs(world.lights or {}) do light_names[#light_names+1]=name end
+    table.sort(light_names)
+    for _,name in ipairs(light_names) do
+        local light=world.lights[name]
+        local row={"NAMED_LIGHT",world3d_escape(name),light.type}
+        for _,key in ipairs(WORLD3D_VISUAL.light_fields) do row[#row+1]=world3d_text_number(light[key] or 0) end
+        lines[#lines+1]=table.concat(row,"\t")
+    end
+    if world.environment then
+        local row={"ENVIRONMENT"}
+        for _,key in ipairs(WORLD3D_VISUAL.environment_fields) do row[#row+1]=world3d_text_number(world.environment[key]) end
+        lines[#lines+1]=table.concat(row,"\t")
+        if world.environment.texture_path then
+            lines[#lines+1]=table.concat({"REFLECTION",world3d_escape(world.environment.texture_path),
+                world3d_text_number(world.environment.reflectivity or 1),world3d_text_number(world.environment.rotation or 0)},"\t")
+        end
+    end
     for name,view in pairs(world.views or {}) do
         local row={"VIEW",world3d_escape(name)}
         for _,key in ipairs(WORLD3D_VIEW_FIELDS) do row[#row+1]=world3d_text_number(view[key]) end
@@ -6428,12 +7379,48 @@ local function world3d_model_text(world)
             end
             if object.visible==0 then row[#row+1]="0" end
             lines[#lines+1]=table.concat(row,"\t")
+            if object.pbr or object.metallic or object.roughness or object.emission or object.cast_shadow then
+                lines[#lines+1]=table.concat({"MATERIAL",world3d_escape(name),object.pbr or 0,
+                    object.metallic or 0,object.roughness or .5,object.emission or 0,object.cast_shadow or 0},"\t")
+            end
+            if object.normal_path or object.normal_bytes or object.normal_scale then
+                lines[#lines+1]=table.concat({"NORMAL",world3d_escape(name),object.normal_scale or 1,
+                    world3d_escape(object.normal_path or ""),world3d_escape(object.normal_mime or ""),
+                    world3d_encode64(object.normal_bytes)},"\t")
+            end
+            if object.gpu_particles then
+                local row={"PARTICLES",world3d_escape(name),object.gpu_particles.started and "1" or "0"}
+                for _,key in ipairs(WORLD3D_PARTICLES.fields) do row[#row+1]=world3d_text_number(object.gpu_particles[key]) end
+                lines[#lines+1]=table.concat(row,"\t")
+            end
+            if object.opacity~=nil then
+                lines[#lines+1]=table.concat({"OPACITY",world3d_escape(name),world3d_text_number(object.opacity)},"\t")
+            end
+            if object.gltf_alpha or object.alpha_blend or object.gltf_emission or object.gltf_maps then
+                local e=object.gltf_emission or {}
+                lines[#lines+1]=table.concat({"GLTF_MATERIAL",world3d_escape(name),object.gltf_alpha or 0,
+                    object.alpha_factor or 1,object.alpha_cutoff or 0,object.alpha_blend and 1 or 0,
+                    e[1] or 0,e[2] or 0,e[3] or 0,object.occlusion_strength or 1},"\t")
+                for key,map in pairs(object.gltf_maps or {}) do
+                    lines[#lines+1]=table.concat({"GLTF_MAP",world3d_escape(name),key,
+                        world3d_escape(map.texture_path or ""),map.texture_mime or "",
+                        map.texture_bytes and world3d_encode64(map.texture_bytes) or ""},"\t")
+                end
+            end
         end
     end
     for _,name in ipairs(world.order) do
         local object=world.objects[name]
         if object and object.view then
             lines[#lines+1]=table.concat({"SURFACE",world3d_escape(name),world3d_escape(object.view),object.unlit==0 and "0" or "1"},"\t")
+        end
+    end
+    if world.hierarchy then
+        for _,child in ipairs(world.order) do
+            local parent=world.hierarchy.parents[child]
+            if parent then
+                lines[#lines+1]=table.concat({"PARENT",world3d_escape(child),world3d_escape(parent)},"\t")
+            end
         end
     end
     return table.concat(lines,"\n") .. "\n"
@@ -6443,7 +7430,14 @@ local function world3d_split_tabs(line)
     for part in (line .. "\t"):gmatch("(.-)\t") do parts[#parts+1]=part end
     return parts
 end
-local function world3d_parse_model(ctx, text, width, height)
+local function world3d_parse_model(ctx, text, width, height, directory)
+    local function asset_path(value)
+        local path=world3d_unescape(value)
+        if path and path~="" and directory and not path:match("^%a:[/\\]") and not path:match("^[/\\]") then
+            return directory .. path
+        end
+        return path
+    end
     local rows={}
     for line in (text .. "\n"):gmatch("(.-)\n") do
         rows[#rows+1]=world3d_split_tabs(line:gsub("\r$",""))
@@ -6456,7 +7450,8 @@ local function world3d_parse_model(ctx, text, width, height)
     end
     local world=world3d_new_world()
     world.width,world.height=width,height
-    local camera_seen,background_seen,spotlight_seen,roll_seen=false,false,false,false
+    local parent_rows={}
+    local camera_seen,background_seen,spotlight_seen,roll_seen,light_type_seen=false,false,false,false,false
     for row_index=2,#rows do
         local row=rows[row_index]
         local kind=row[1]
@@ -6491,6 +7486,127 @@ local function world3d_parse_model(ctx, text, width, height)
                     "angle","range","intensity","ambient",
                     "red","green","blue"}
             offset=1
+        elseif kind=="ENVIRONMENT" then
+            if world.environment or #row~=8 then return nil,"invalid ENVIRONMENT row "..row_index end
+            world.environment={}
+            for i,key in ipairs(WORLD3D_VISUAL.environment_fields) do
+                local value=world3d_number(ctx,row[i+1],key)
+                if not value or key=="intensity" and value>1 then return nil,"invalid environment field "..key end
+                world.environment[key]=value
+            end
+            fields={};offset=1
+        elseif kind=="REFLECTION" then
+            local path=asset_path(row[2] or "")
+            local strength=world3d_number(ctx,row[3],"reflectivity")
+            local rotation=world3d_number(ctx,row[4],"rotation")
+            if #row~=4 or not world.environment or world.environment.texture_path or not path or path=="" or not strength or not rotation then
+                return nil,"invalid REFLECTION row "..row_index
+            end
+            world.environment.texture_path,world.environment.reflectivity,world.environment.rotation=path,strength,rotation
+            fields={};offset=1
+        elseif kind=="OPACITY" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            local value=world3d_number(ctx,row[3],"opacity")
+            if #row~=3 or not object or object.opacity~=nil or not value then return nil,"invalid OPACITY row "..row_index end
+            object.opacity,world._transparent=value,true
+            fields={};offset=1
+        elseif kind=="GLTF_MATERIAL" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            if #row~=10 or not object or object.gltf_alpha~=nil then return nil,"invalid GLTF_MATERIAL row "..row_index end
+            local values={}
+            for index=3,10 do
+                local value=tonumber(row[index])
+                if not value or value<0 or value==math.huge or value~=value then return nil,"invalid glTF material value" end
+                values[index]=value
+            end
+            if values[3]%1~=0 or values[3]>2 or values[4]>1 or values[6]%1~=0 or values[6]>1 or values[10]>1 then
+                return nil,"invalid glTF alpha mode or strength"
+            end
+            object.gltf_alpha,object.alpha_factor,object.alpha_cutoff,object.alpha_blend=
+                values[3],values[4],values[5],values[6]==1
+            object.gltf_emission,object.occlusion_strength={values[7],values[8],values[9]},values[10]
+            fields={};offset=1
+        elseif kind=="GLTF_MAP" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            local key,path,mime=row[3],asset_path(row[4] or ""),row[5]
+            if #row~=6 or not object or not object.uvs or not path or
+                (key~="metallic_roughness" and key~="occlusion" and key~="emission") or
+                (object.gltf_maps and object.gltf_maps[key]) then return nil,"invalid GLTF_MAP row "..row_index end
+            local bytes=row[6]~="" and world3d_base64(row[6]) or nil
+            if (path=="")== (bytes==nil) or (bytes and mime~="image/png" and mime~="image/jpeg") then
+                return nil,"invalid glTF map source"
+            end
+            object.gltf_maps=object.gltf_maps or {}
+            object.gltf_maps[key]={texture_path=path~="" and path or nil,texture_bytes=bytes,
+                texture_mime=mime~="" and mime or nil,uvs=true}
+            fields={};offset=1
+        elseif kind=="LIGHT_TYPE" then
+            if light_type_seen or #row~=2 or (row[2]~="point" and row[2]~="directional") then
+                return nil,"invalid LIGHT_TYPE row "..row_index
+            end
+            light_type_seen=true;world.spotlight.type=row[2];fields={};offset=1
+        elseif kind=="LIGHT_SHADOW" then
+            local shadow,softness=tonumber(row[2]),tonumber(row[3] or 0)
+            if #row<2 or #row>3 or (shadow~=0 and shadow~=1) or not softness or
+               not world3d_number(ctx,softness,"softness") or world.spotlight.shadow~=nil then
+                return nil,"invalid LIGHT_SHADOW row "..row_index
+            end
+            world.spotlight.shadow,world.spotlight.softness=shadow,softness;fields={};offset=1
+        elseif kind=="NAMED_LIGHT" then
+            local name=world3d_unescape(row[2] or "")
+            local lights=world.lights or {}
+            if #row~=3+#WORLD3D_VISUAL.light_fields or not name or name=="" or lights[name] or
+                (row[3]~="spot" and row[3]~="directional" and row[3]~="point") then return nil,"invalid NAMED_LIGHT row "..row_index end
+            local light={type=row[3]}
+            for index,key in ipairs(WORLD3D_VISUAL.light_fields) do
+                light[key]=world3d_number(ctx,row[3+index],key)
+                if light[key]==nil then return nil,"invalid named light field "..key end
+            end
+            lights[name],world.lights=light,lights
+            fields={};offset=1
+        elseif kind=="MATERIAL" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            if #row~=7 or not object or object.pbr~=nil then return nil,"invalid MATERIAL row "..row_index end
+            for i,key in ipairs(WORLD3D_VISUAL.fields) do
+                local value=tonumber(row[i+2])
+                if not value or not world3d_number(ctx,value,key) then
+                    return nil,"invalid MATERIAL field "..key
+                end
+                object[key]=value
+            end
+            fields={};offset=1
+        elseif kind=="PARTICLES" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            local keys=WORLD3D_PARTICLES.fields
+            if #row~=#keys+3 or not object or object.kind~="mesh" or not object.uvs or object.gpu_particles or
+               (row[3]~="0" and row[3]~="1") then return nil,"invalid PARTICLES row "..row_index
+            end
+            local particle={}
+            for i,key in ipairs(keys) do
+                particle[key]=world3d_number(ctx,row[i+3],key)
+                if particle[key]==nil then return nil,"invalid particle setting "..key end
+            end
+            if particle.count~=math.floor(particle.count) or particle.count<1 or particle.count~=#object.triangles/12 or
+               particle.lifetime<=0 or particle.size<=0 or particle.spread<0 or (particle.loop~=0 and particle.loop~=1) then
+                return nil,"invalid particle settings"
+            end
+            particle.started=row[3]=="1" and engine_tick_now_ms() or nil
+            object.gpu_particles,world.has_gpu_particles=particle,true
+            fields={};offset=1
+        elseif kind=="NORMAL" then
+            local object=world.objects[world3d_unescape(row[2] or "") or ""]
+            local scale,path,mime=tonumber(row[3]),asset_path(row[4] or ""),world3d_unescape(row[5] or "")
+            if #row~=6 or not object or object.normal_scale~=nil or not scale or not world3d_number(ctx,scale,"normal_scale") or
+               not path or not mime or ((path~="" or row[6]~="") and not object.uvs) or (path~="" and row[6]~="") then
+                return nil,"invalid NORMAL row "..row_index
+            end
+            local bytes
+            if row[6]~="" then
+                bytes=world3d_base64(row[6])
+                if not bytes then return nil,"invalid NORMAL image" end
+            end
+            object.normal_scale,object.normal_path,object.normal_mime,object.normal_bytes=scale,path~="" and path or nil,mime~="" and mime or nil,bytes
+            fields={};offset=1
         elseif kind=="VIEW" then
             local name=world3d_unescape(row[2] or "")
             world.views=world.views or {}
@@ -6507,6 +7623,13 @@ local function world3d_parse_model(ctx, text, width, height)
             if #row~=4 or not object or object.kind~="mesh" or not object.uvs or
                not (world.views and world.views[view]) or (row[4]~="0" and row[4]~="1") then return nil,"invalid SURFACE row "..row_index end
             object.view,object.unlit=view,tonumber(row[4]);fields={};offset=1
+        elseif kind=="PARENT" then
+            local child,parent=world3d_unescape(row[2] or ""),world3d_unescape(row[3] or "")
+            if #row~=3 or not child or not parent or child=="" or parent=="" or parent_rows[child] then
+                return nil,"invalid PARENT row "..row_index
+            end
+            parent_rows[child]=parent
+            fields={};offset=1
         elseif kind=="BOX" or kind=="MESH" then
             local expected=kind=="MESH" and (version=="4IM3-WORLD3D-2" and 20 or 16) or 14
             if #row~=expected and #row~=expected+1 then
@@ -6545,7 +7668,7 @@ local function world3d_parse_model(ctx, text, width, height)
                 local uv,uv_error=world3d_parse_uvs(row[17],#vertices)
                 if uv_error then return nil,"row " .. row_index .. ": " .. uv_error end
                 target.uvs=uv
-                target.texture_path=world3d_unescape(row[18])
+                target.texture_path=asset_path(row[18])
                 target.texture_mime=world3d_unescape(row[19])
                 if not target.texture_path or not target.texture_mime then
                     return nil,"row " .. row_index .. ": invalid texture metadata"
@@ -6568,6 +7691,10 @@ local function world3d_parse_model(ctx, text, width, height)
        world.camera.near>=world.camera.far then
         return nil,"model needs a valid camera and background"
     end
+    for child,parent in pairs(parent_rows) do
+        local ok,why=WORLD3D_PARENTING.link(world,child,parent)
+        if not ok then return nil,why end
+    end
     return world
 end
 local function world3d_export_text(world)
@@ -6579,7 +7706,7 @@ local function world3d_export_text(world)
     local function fields(object, names)
         local values={}
         for _, name in ipairs(names) do
-            values[#values+1]=name .. ":" .. world3d_text_number(object[name])
+            values[#values+1]=name .. ":" .. world3d_text_number(object[name] or 0)
         end
         return table.concat(values,",")
     end
@@ -6587,10 +7714,27 @@ local function world3d_export_text(world)
         {"x","y","z","yaw","pitch","roll","fov","near","far"}) .. " |+|"
     lines[#lines+1]="!world3d | background | " .. fields(world.background,
         {"red","green","blue"}) .. " |+|"
-    lines[#lines+1]="!world3d | spotlight | " .. fields(world.spotlight,
+    local light_type=world.spotlight.type
+    local light_command=light_type~="spot" and "!world3d | light | type:"..light_type.."," or "!world3d | spotlight | "
+    lines[#lines+1]=light_command .. fields(world.spotlight,
         {"enabled","x","y","z","yaw","pitch","angle","range",
-         "intensity","ambient","red","green","blue"}) .. " |+|"
+         "intensity","ambient","red","green","blue"}) ..
+         (world.spotlight.shadow==1 and ",shadow:1" or "") ..
+         (world.spotlight.softness and ",softness:"..world3d_text_number(world.spotlight.softness) or "") .. " |+|"
+    local light_names={}
+    for name in pairs(world.lights or {}) do light_names[#light_names+1]=name end
+    table.sort(light_names)
+    for _,name in ipairs(light_names) do
+        local light=world.lights[name]
+        lines[#lines+1]=("!world3d | light | name:%q,type:%s,"):format(name,light.type)..
+            fields(light,WORLD3D_VISUAL.light_fields).." |+|"
+    end
     local view_alias={}
+    if world.environment then
+        local e=world.environment
+        local map=e.texture_path and (" | texture:%q,reflectivity:%.9g,rotation:%.9g"):format(e.texture_path,e.reflectivity or 1,e.rotation or 0) or ""
+        lines[#lines+1]="!world3d | environment | "..fields(e,WORLD3D_VISUAL.environment_fields)..map.." |+|"
+    end
     local view_index=0
     for name,view in pairs(world.views or {}) do
         view_index=view_index+1
@@ -6617,7 +7761,14 @@ local function world3d_export_text(world)
             local command="!world3d | " .. (object.kind=="mesh" and "mesh" or "box") ..
                 " | name:" .. export_name .. " | " ..
                 fields(object,world3d_properties)
-            if object.kind=="mesh" then
+            if object.gpu_particles then
+                command="!world3d | particles | name:"..export_name.." | "..fields(object,world3d_properties)..
+                        " | "..fields(object.gpu_particles,WORLD3D_PARTICLES.fields)
+                if not object.gpu_particles.started then
+                    lines[#lines+1]=command.." |+|"
+                    command="!world3d | particles | name:"..export_name..",mode:stop"
+                end
+            elseif object.kind=="mesh" then
                 local vertices,faces=world3d_geometry_text(object)
                 command=command .. ' | vertices:"' .. vertices ..
                     '" | triangles:"' .. faces .. '"'
@@ -6634,9 +7785,36 @@ local function world3d_export_text(world)
                     command=command .. ' | image:"' .. world3d_encode64(object.texture_bytes) .. '"' ..
                         ' | mime:"' .. (object.texture_mime or "image/png") .. '"'
                 end
+                if object.normal_path then command=command..(" | normal:%q"):format(object.normal_path) end
+                if object.normal_bytes then
+                    command=command..(" | normal_image:%q | normal_mime:%q"):format(
+                        world3d_encode64(object.normal_bytes),object.normal_mime or "image/png")
+                end
+                if object.normal_scale then command=command.." | normal_scale:"..world3d_text_number(object.normal_scale) end
             end
-            if object.visible==0 then command=command .. " | visible:0" end
+            if not object.gpu_particles then
+                if object.visible==0 then command=command .. " | visible:0" end
+                for _,key in ipairs(WORLD3D_VISUAL.fields) do
+                    if object[key]~=nil then
+                        command=command.." | "..key..":"..world3d_text_number(object[key])
+                    end
+                end
+            end
             lines[#lines+1]=command .. " |+|"
+            if object.opacity~=nil then
+                lines[#lines+1]="!world3d | set | name:"..export_name..",opacity:"..world3d_text_number(object.opacity).." |+|"
+            end
+            if object.gpu_particles and object.visible==0 then
+                lines[#lines+1]="!world3d | set | name:"..export_name..",visible:0 |+|"
+            end
+        end
+    end
+    if world.hierarchy then
+        for _,child in ipairs(world.order) do
+            local parent=world.hierarchy.parents[child]
+            if parent then
+                lines[#lines+1]=("!world3d | parent | name:%q,parent:%q |+|"):format(child,parent)
+            end
         end
     end
     return table.concat(lines,"\n") .. "\n"
@@ -6862,13 +8040,19 @@ local function world3d_obj(path, content)
                                 math.floor(math.max(0,math.min(1,g))*255+0.5),
                                 math.floor(math.max(0,math.min(1,b))*255+0.5)}
                         end
-                    elseif key == "map_Kd" and active then
+                    elseif key=="d" and active then
+                        local alpha=tonumber(value)
+                        if alpha and alpha>=0 and alpha<1 then
+                            materials[active]=materials[active] or {}
+                            materials[active].opacity=alpha
+                        end
+                    elseif (key == "map_Kd" or key == "norm") and active then
                         local image_path,image_error=world3d_asset_sibling(sibling,value)
                         if not image_path then error("OBJ material texture: " .. image_error) end
                         local image,read_error=world3d_read_asset(image_path)
                         if not image then error("OBJ material texture: " .. read_error) end
                         materials[active]=materials[active] or {}
-                        materials[active].texture_path=image_path
+                        materials[active][key=="norm" and "normal_path" or "texture_path"]=image_path
                     end
                 end
             end
@@ -6907,6 +8091,8 @@ local function world3d_obj(path, content)
         if not valid then error("OBJ material '" .. name .. "': " .. why) end
         part.color = color
         part.texture_path=material.texture_path
+        part.normal_path=material.normal_path
+        part.opacity=material.opacity
         result[#result + 1] = part
     end
     if #result == 0 then error("OBJ contains no triangle faces") end
@@ -6956,6 +8142,208 @@ local function world3d_mat_node(t,q,s)
             (2*(x*z+y*w))*s[3],(2*(y*z-x*w))*s[3],(1-2*(x*x+y*y))*s[3],0,
             t[1],t[2],t[3],1}
 end
+WORLD3D_PARENTING={}
+do
+    local pose_fields={"x","y","z","pitch","yaw","roll","width","height","depth"}
+    local function pose(object,fields)
+        local values={}
+        for _,key in ipairs(pose_fields) do values[key]=fields[key] or object[key] end
+        return values
+    end
+    local function matrix(p)
+        local x,y,z=math.rad(p.pitch)*.5,math.rad(p.yaw)*.5,math.rad(p.roll)*.5
+        local a,b,c=math.sin(x),math.sin(y),math.sin(z)
+        local A,B,C=math.cos(x),math.cos(y),math.cos(z)
+        return world3d_mat_node({p.x,p.y,p.z},
+            {a*B*C-A*b*c,A*b*C+a*B*c,A*B*c-a*b*C,A*B*C+a*b*c},
+            {p.width,p.height,p.depth})
+    end
+    local function inverse(m)
+        -- The input is a translation, rotation and positive column scales.
+        local x=m[1]^2+m[2]^2+m[3]^2
+        local y=m[5]^2+m[6]^2+m[7]^2
+        local z=m[9]^2+m[10]^2+m[11]^2
+        if x<=0 or y<=0 or z<=0 then return nil end
+        local out={m[1]/x,m[5]/y,m[9]/z,0, m[2]/x,m[6]/y,m[10]/z,0,
+                   m[3]/x,m[7]/y,m[11]/z,0, 0,0,0,1}
+        local t=world3d_mat_point(out,{-m[13],-m[14],-m[15]})
+        out[13],out[14],out[15]=t[1],t[2],t[3]
+        return out
+    end
+    local function decompose(m)
+        local x,y,z=math.sqrt(m[1]^2+m[2]^2+m[3]^2),math.sqrt(m[5]^2+m[6]^2+m[7]^2),math.sqrt(m[9]^2+m[10]^2+m[11]^2)
+        if x<=0 or y<=0 or z<=0 then return nil end
+        local dot=math.max(math.abs((m[1]*m[5]+m[2]*m[6]+m[3]*m[7])/(x*y)),
+                           math.abs((m[1]*m[9]+m[2]*m[10]+m[3]*m[11])/(x*z)),
+                           math.abs((m[5]*m[9]+m[6]*m[10]+m[7]*m[11])/(y*z)))
+        if dot>1e-4 then return nil end
+        local yaw=math.asin(math.max(-1,math.min(1,-m[3]/x)))
+        local pitch,roll=0,math.atan2(-m[5]/y,m[6]/y)
+        if math.abs(math.cos(yaw))>1e-6 then
+            pitch,roll=math.atan2(m[7]/y,m[11]/z),math.atan2(m[2]/x,m[1]/x)
+        end
+        return {x=m[13],y=m[14],z=m[15],pitch=math.deg(pitch),yaw=math.deg(yaw),roll=math.deg(roll),
+                width=x,height=y,depth=z}
+    end
+
+    local function check_link(world,child,parent)
+        if not world.objects[child] or (parent and not world.objects[parent]) then
+            return false,"World3D Error: parenting needs existing object names"
+        end
+        local parents=world.hierarchy and world.hierarchy.parents or {}
+        local ancestor,seen=parent,{}
+        while ancestor do
+            if ancestor==child or seen[ancestor] then return false,"World3D Error: parenting would create a cycle" end
+            seen[ancestor]=true
+            ancestor=parents[ancestor]
+        end
+        return true
+    end
+
+    function WORLD3D_PARENTING.link(world,child,parent)
+        local ok,why=check_link(world,child,parent)
+        if not ok then return false,why end
+        local graph=world.hierarchy or {parents={},children={}}
+        local old=graph.parents[child]
+        if old==parent then return true end
+        if old then
+            graph.children[old][child]=nil
+            if not next(graph.children[old]) then graph.children[old]=nil end
+        end
+        graph.parents[child]=parent
+        if parent then
+            graph.children[parent]=graph.children[parent] or {}
+            graph.children[parent][child]=true
+        end
+        world.hierarchy=next(graph.parents) and graph or nil
+        return true
+    end
+
+    function WORLD3D_PARENTING.link_names(world,name,parent_name)
+        local parts=world.imports or {}
+        local children=world.objects[name] and {name} or parts[name]
+        if not children then return false,"World3D Error: No object or imported model named '"..name.."'" end
+        local parent=parent_name
+        if parent and not world.objects[parent] and parts[parent] then parent=parts[parent][1] end
+        for _,child in ipairs(children) do
+            local ok,why=check_link(world,child,parent)
+            if not ok then return false,why end
+        end
+        for _,child in ipairs(children) do WORLD3D_PARENTING.link(world,child,parent) end
+        return true
+    end
+
+    local function replace_import_part(world,name,replacement)
+        for alias,names in pairs(world.imports or {}) do
+            for index=#names,1,-1 do
+                if names[index]==name then
+                    if replacement then names[index]=replacement else table.remove(names,index) end
+                end
+            end
+            if #names==0 then world.imports[alias]=nil end
+        end
+    end
+
+    function WORLD3D_PARENTING.remove(world,name)
+        replace_import_part(world,name,nil)
+        if not world.hierarchy then return end
+        local graph=world.hierarchy
+        for child in pairs(graph.children[name] or {}) do graph.parents[child]=nil end
+        graph.children[name]=nil
+        WORLD3D_PARENTING.link(world,name,nil)
+        if not next(graph.parents) then world.hierarchy=nil end
+    end
+
+    function WORLD3D_PARENTING.rename(world,name,replacement)
+        replace_import_part(world,name,replacement)
+        if not world.hierarchy then return end
+        local graph=world.hierarchy
+        local parent=graph.parents[name]
+        if parent then
+            graph.parents[replacement],graph.parents[name]=parent,nil
+            graph.children[parent][replacement],graph.children[parent][name]=true,nil
+        end
+        local children=graph.children[name]
+        if children then
+            graph.children[replacement],graph.children[name]=children,nil
+            for child in pairs(children) do graph.parents[child]=replacement end
+        end
+    end
+
+    function WORLD3D_PARENTING.visible(world,name,object)
+        if object.visible==0 then return false end
+        if world.hierarchy then
+            local parent=world.hierarchy.parents[name]
+            while parent do
+                if world.objects[parent] and world.objects[parent].visible==0 then return false end
+                parent=world.hierarchy.parents[parent]
+            end
+        end
+        return true
+    end
+
+    function WORLD3D_PARENTING.prepare(world,prepared)
+        local graph=world.hierarchy
+        if not graph then return prepared end
+        local explicit,remaining={},{}
+        for _,change in ipairs(prepared) do
+            if change.name and (graph.parents[change.name] or graph.children[change.name]) then
+                local fields=explicit[change.name] or {}
+                for key,value in pairs(change.values) do fields[key]=value end
+                explicit[change.name]=fields
+            else
+                remaining[#remaining+1]=change
+            end
+        end
+        if not next(explicit) then return prepared end
+        local pending={}
+        for name in pairs(explicit) do
+            local parent=graph.parents[name]
+            while parent and not explicit[parent] do parent=graph.parents[parent] end
+            if not parent then pending[#pending+1]={name=name} end
+        end
+        while #pending>0 do
+            local item=table.remove(pending)
+            local name=item.name
+            local object=world.objects[name]
+            local direct=explicit[name] or {}
+            local fields=direct
+            if item.delta then
+                local complete=true
+                for _,key in ipairs(pose_fields) do
+                    if direct[key]==nil then complete=false;break end
+                end
+                if not complete then
+                    fields=decompose(world3d_mat_mul(item.delta,matrix(pose(object,{}))))
+                    if not fields then return nil,"World3D Error: parent transform would shear object '"..name.."'" end
+                    for key,value in pairs(direct) do fields[key]=value end
+                end
+            end
+            local changed=false
+            for _,key in ipairs(pose_fields) do
+                local value=fields[key]
+                if value~=nil and value~=object[key] then
+                    if value~=value or math.abs(value)==math.huge or
+                       ((key=="width" or key=="height" or key=="depth") and value<=0) then
+                        return nil,"World3D Error: inherited transform is invalid for '"..name.."'"
+                    end
+                    changed=true
+                end
+            end
+            local children=graph.children[name]
+            local delta
+            if children and changed then
+                local old_inverse=inverse(matrix(pose(object,{})))
+                if not old_inverse then return nil,"World3D Error: parent transform cannot be inverted" end
+                delta=world3d_mat_mul(matrix(pose(object,fields)),old_inverse)
+            end
+            for child in pairs(children or {}) do pending[#pending+1]={name=child,delta=delta} end
+            remaining[#remaining+1]={name=name,target=object,values=fields}
+        end
+        return remaining
+    end
+end
+
 local function world3d_quat_normalize(q)
     local n=math.sqrt(q[1]^2+q[2]^2+q[3]^2+q[4]^2)
     if n<1e-10 then error("glTF animation has a zero rotation") end
@@ -7004,8 +8392,8 @@ local function world3d_track_value(track,time)
     if track.path=="rotation" then return world3d_quat_normalize(out) end
     return out
 end
-local function world3d_animation_apply(world,model,clip,time,yield_check)
-    local pose,matrices,skin_matrices={},{},{}
+local function world3d_animation_pose(model,clip,time)
+    local pose={}
     for i,node in ipairs(model.nodes) do
         pose[i]={translation=node.translation,rotation=node.rotation,
                  scale=node.scale,weights=node.weights}
@@ -7013,6 +8401,23 @@ local function world3d_animation_apply(world,model,clip,time,yield_check)
     if clip then
         for _,track in ipairs(clip.tracks) do
             pose[track.node][track.path]=world3d_track_value(track,time)
+        end
+    end
+    return pose
+end
+local function world3d_animation_apply(world,model,clip,time,yield_check,previous,weight)
+    local pose=world3d_animation_pose(model,clip,time)
+    local matrices,skin_matrices={},{}
+    if previous and weight<1 then
+        for index,node in ipairs(pose) do
+            local from=previous[index]
+            for _,field in ipairs({'translation','rotation','scale','weights'}) do
+                local a,b=from[field] or {},node[field] or {}
+                local mixed,sign={},1
+                if field=='rotation' and #a==4 and #b==4 and a[1]*b[1]+a[2]*b[2]+a[3]*b[3]+a[4]*b[4]<0 then sign=-1 end
+                for i=1,math.max(#a,#b) do mixed[i]=(a[i] or 0)*(1-weight)+(b[i] or 0)*sign*weight end
+                node[field]=field=='rotation' and #mixed==4 and world3d_quat_normalize(mixed) or mixed
+            end
         end
     end
     local visiting={}
@@ -7109,6 +8514,7 @@ local function world3d_animation_apply(world,model,clip,time,yield_check)
         end
     end
     model.pose_time=time or 0
+    model.render_pose=pose
     world.version=world.version+1
 end
 local function world3d_animation_tick(dt,deadline,owner)
@@ -7118,15 +8524,19 @@ local function world3d_animation_tick(dt,deadline,owner)
             local playback=model.playback
             if playback and playback.playing then
                 local clip=model.clips[playback.clip]
-                local next_time=playback.time+math.max(0,math.min(0.5,dt or 0))*playback.speed
+                local step=math.max(0,math.min(0.5,dt or 0))
+                local next_time=playback.time+step*playback.speed
+                if playback.blend then
+                    playback.blend.elapsed=playback.blend.elapsed+step
+                    if playback.blend.elapsed>=playback.blend.duration then playback.blend=nil end
+                end
                 if clip.duration>0 then
                     if playback.loop then next_time=next_time%clip.duration
                     elseif next_time>=clip.duration then
                         next_time=clip.duration
-                        playback.playing=false
-                        playback._ending=true
+                        if not playback.blend then playback.playing=false;playback._ending=true end
                     end
-                else playback.playing=false;playback._ending=not playback.loop end
+                elseif not playback.blend then playback.playing=false;playback._ending=not playback.loop end
                 playback.time=next_time
                 model.animation_dirty=true
             end
@@ -7147,11 +8557,15 @@ local function world3d_animation_tick(dt,deadline,owner)
         local job=model.animation_job
         if not job then
             job={time=playback.time,clip=playback.clip}
+            if playback.blend then
+                job.previous=playback.blend.pose
+                job.weight=math.min(1,playback.blend.elapsed/playback.blend.duration)
+            end
             job.thread=coroutine.create(function()
                 world3d_animation_apply(world,model,model.clips[job.clip],job.time,
                     deadline and function()
                         if job.deadline and engine_tick_now_ms()>=job.deadline then coroutine.yield() end
-                    end or nil)
+                    end or nil,job.previous,job.weight)
             end)
             model.animation_job=job
         end
@@ -7177,6 +8591,9 @@ local function world3d_animation_tick(dt,deadline,owner)
     end
 end
 local function world3d_gltf(path, content)
+    if tostring(path):lower():match("%.glb$") and content:sub(1,4)~="glTF" then
+        error("Invalid GLB model: expected a binary glTF header. The file may contain script text or a failed download; restore the original model file.")
+    end
     local function u32(data, offset)
         local a,b,c,d = data:byte(offset + 1, offset + 4)
         if not d then error("truncated glTF binary data") end
@@ -7204,8 +8621,8 @@ local function world3d_gltf(path, content)
     if not document.asset or tostring(document.asset.version):sub(1,2) ~= "2." then
         error("glTF asset must be version 2.0")
     end
-    if document.extensionsRequired and #document.extensionsRequired > 0 then
-        error("glTF requires unsupported extension " .. tostring(document.extensionsRequired[1]))
+    for _,extension in ipairs(document.extensionsRequired or {}) do
+        if extension~="KHR_materials_emissive_strength" then error("glTF requires unsupported extension " .. tostring(extension)) end
     end
     local buffers = {}
     for i, description in ipairs(document.buffers or {}) do
@@ -7390,7 +8807,15 @@ local function world3d_gltf(path, content)
                 if type(value)~="number" then error("invalid glTF base color") end
                 color[channel]=math.floor(math.max(0,math.min(1,value))*255+0.5)
             end
-            local part={vertices=vertices,triangles=triangles,color=color,uvs=uvs}
+            local part={vertices=vertices,triangles=triangles,color=color,uvs=uvs,linear_color=factor}
+            local alpha=math.max(0,math.min(1,factor[4] or 1))
+            if material.alphaMode=="BLEND" then part.opacity,part.alpha_blend=alpha,true
+            elseif material.alphaMode=="MASK" then
+                part.gltf_alpha,part.alpha_factor,part.alpha_cutoff=2,alpha,material.alphaCutoff or 0.5
+                if type(part.alpha_cutoff)~="number" or part.alpha_cutoff<0 then error("invalid glTF alpha cutoff") end
+            else part.gltf_alpha=1 end
+            part.metallic=type(pbr.metallicFactor)=="number" and math.max(0,math.min(1,pbr.metallicFactor)) or 1
+            part.roughness=type(pbr.roughnessFactor)=="number" and math.max(0,math.min(1,pbr.roughnessFactor)) or 1
             if pbr.baseColorTexture then
                 if pbr.baseColorTexture.texCoord and pbr.baseColorTexture.texCoord~=0 then
                     error("glTF base color uses unsupported texture coordinate set")
@@ -7398,6 +8823,36 @@ local function world3d_gltf(path, content)
                 if not uvs then error("glTF textured primitive has no TEXCOORD_0") end
                 part.texture_path,part.texture_bytes,part.texture_mime=
                     texture_source(pbr.baseColorTexture.index)
+            end
+            local normal=material.normalTexture
+            if normal and uvs and (normal.texCoord or 0)==0 then
+                part.normal_path,part.normal_bytes,part.normal_mime=texture_source(normal.index)
+                part.normal_scale=type(normal.scale)=="number" and math.max(0,normal.scale) or 1
+            end
+            local emission=material.emissiveFactor
+            if emission then
+                local strength=(material.extensions or {}).KHR_materials_emissive_strength
+                strength=strength and strength.emissiveStrength or 1
+                if type(strength)~="number" or strength<0 then error("invalid glTF emissive strength") end
+                part.gltf_emission={}
+                for channel=1,3 do
+                    if type(emission[channel])~="number" then error("invalid glTF emissive factor") end
+                    part.gltf_emission[channel]=math.max(0,emission[channel])*strength
+                end
+            end
+            for key,info in pairs({metallic_roughness=pbr.metallicRoughnessTexture,
+                                   occlusion=material.occlusionTexture,emission=material.emissiveTexture}) do
+                if uvs and (info.texCoord or 0)==0 then
+                    local path,bytes,mime=texture_source(info.index)
+                    if path or bytes then
+                        part.gltf_maps=part.gltf_maps or {}
+                        part.gltf_maps[key]={texture_path=path,texture_bytes=bytes,texture_mime=mime,uvs=true}
+                    end
+                end
+            end
+            local occlusion=material.occlusionTexture
+            if occlusion and type(occlusion.strength)=="number" then
+                part.occlusion_strength=math.max(0,math.min(1,occlusion.strength))
             end
             local targets={}
             for _,target in ipairs(primitive.targets or {}) do
@@ -7724,6 +9179,22 @@ local function world3d_preload_fetch(ctx,path)
 end
 -- Validate the complete scene update first, then publish object and camera
 -- transforms together. An animated import name addresses all of its parts.
+function WORLD3D_PARENTING.apply(prepared)
+    local changed=false
+    for _,change in ipairs(prepared) do
+        for key,value in pairs(change.values) do
+            if change.target[key]~=value then
+                change.target[key]=value
+                changed=true
+            end
+            if change.target._mesh_previous then
+                change.target._mesh_previous[key]=value
+            end
+        end
+    end
+    return changed
+end
+
 function world3d_apply_updates(ctx,world,rows,camera)
     local prepared={}
     if type(rows)~="table" then return false,"World3D Error: objects must be a list" end
@@ -7756,15 +9227,19 @@ function world3d_apply_updates(ctx,world,rows,camera)
         local values,why=changes(row,world3d_allowed.set)
         if not values then return false,"World3D Error: "..why end
         local targets={}
-        if world.objects[row.name] then targets[1]=world.objects[row.name]
+        if world.objects[row.name] then targets[1]=row.name
+        elseif world.imports and world.imports[row.name] then targets=world.imports[row.name]
         elseif world.animations and world.animations[row.name] then
             for _,binding in ipairs(world.animations[row.name].bindings) do
                 local object=world.objects[binding.name]
                 if not object then return false,"World3D Error: missing imported part '"..binding.name.."'" end
-                targets[#targets+1]=object
+                targets[#targets+1]=binding.name
             end
         else return false,"World3D Error: No object or imported model named '"..row.name.."'" end
-        for _,target in ipairs(targets) do prepared[#prepared+1]={target=target,values=values} end
+        for _,name in ipairs(targets) do
+            local object=world.objects[name]
+            prepared[#prepared+1]={name=name,target=object,values=values}
+        end
     end
     if camera~=nil then
         if type(camera)~="table" or camera.name~=nil then
@@ -7777,19 +9252,19 @@ function world3d_apply_updates(ctx,world,rows,camera)
         end
         prepared[#prepared+1]={target=world.camera,values=values}
     end
-    local changed=false
-    for _,change in ipairs(prepared) do
-        for key,value in pairs(change.values) do
-            if change.target[key]~=value then
-                change.target[key]=value
-                changed=true
-            end
-            if change.target._mesh_previous then
-                change.target._mesh_previous[key]=value
+    if world.hierarchy then
+        local planned,why=WORLD3D_PARENTING.prepare(world,prepared)
+        if not planned then return false,why end
+        prepared=planned
+    end
+    if WORLD3D_PARENTING.apply(prepared) then
+        if not world._transparent then
+            for _,change in ipairs(prepared) do
+                if change.values.opacity~=nil then world._transparent=true;break end
             end
         end
+        world.version=world.version+1
     end
-    if changed then world.version=world.version+1 end
     return true
 end
 -- Async geometry preparation owns its coroutine and temporary arrays. Input
@@ -7888,7 +9363,7 @@ function world3d_queue_mesh(ctx,world,fields,action,asynchronous)
                 local name,problem=world3d_name(ctx,raw)
                 if not name then return false,"World3D Error: "..problem end
                 values[key]=name
-            elseif key=="texture" then
+            elseif key=="texture" or key=="normal" then
                 local path,problem=world3d_file_path(ctx,raw)
                 if not path then return false,"World3D Error: "..problem end
                 values[key]=path
@@ -8000,8 +9475,18 @@ function world3d_queue_mesh(ctx,world,fields,action,asynchronous)
                 if key~="name" and not fields[key] then object[key]=previous[key] end
             end
         end
+        if previous and world.hierarchy then
+            local changed={}
+            for key in pairs(world3d_allowed.set) do
+                if key~="name" and previous[key]~=object[key] then changed[key]=object[key] end
+            end
+            local planned,problem=WORLD3D_PARENTING.prepare(world,{{name=name,target=previous,values=changed}})
+            if not planned then error(problem) end
+            WORLD3D_PARENTING.apply(planned)
+        end
         object._mesh_previous,object._mesh_status=previous,status
         world.objects[name]=object
+        if object.opacity~=nil then world._transparent=true end
         if not previous then world.order[#world.order+1]=name end
         world.version=world.version+1
         status.state,status.stage="done","queued"
@@ -8057,11 +9542,363 @@ function world3d_mesh_tick(deadline)
         if not running then break end
     end
 end
-engine["world3d"] = function(ctx, state, args)
-    if args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('world3d',args) then
+local world3d_reference_actions={set=true,get=true,bounds=true,remove=true}
+WORLD3D_PARTICLES={fields={"count","lifetime","size","spread","velocity","gravity","loop"}}
+function WORLD3D_PARTICLES.mesh(count)
+    local vertices,triangles,uvs={},{},{}
+    local corners={{-.5,-.3,-.3},{.5,-.3,-.3},{0,.5,0},{0,-.3,.5}}
+    local faces={1,2,3,1,3,4,2,4,3,1,4,2}
+    local seed=31
+    for i=1,count do
+        seed=(seed*48271)%2147483647
+        local offset=#vertices
+        local uv={seed/2147483647,(i-1)/count}
+        for _,corner in ipairs(corners) do
+            vertices[#vertices+1]=corner
+            uvs[#uvs+1]=uv
+        end
+        for _,index in ipairs(faces) do triangles[#triangles+1]=offset+index end
+    end
+    return vertices,triangles,uvs
+end
+function WORLD3D_PARTICLES.configure(ctx,world,fields)
+    local name,why=world3d_name(ctx,fields.name)
+    if not name then return false,why end
+    local mode=fields.mode or "create"
+    local object=world.objects[name]
+    if object and not object.gpu_particles then return false,"'"..name.."' is not a particle emitter" end
+    if mode=="start" or mode=="stop" then
+        if not object then return false,"No particle emitter named '"..name.."'" end
+        for key in pairs(fields) do
+            if key~="name" and key~="mode" then return false,"Set emitter options with mode:create" end
+        end
+        object.gpu_particles.started=mode=="start" and engine_tick_now_ms() or nil
+        world.version=world.version+1
+        return true
+    end
+    if mode~="create" then return false,"Particle mode must be create, start, or stop" end
+    local settings={count=64,lifetime=1.4,size=.22,spread=2,velocity=4,gravity=-8,loop=0}
+    local pose={x=0,y=0,z=-4,width=1,height=1,depth=1,yaw=0,pitch=0,roll=0,
+                red=232,green=165,blue=80,visible=1,kind="mesh"}
+    for key,raw in pairs(fields) do
+        if key~="name" and key~="mode" then
+            local value,problem=world3d_number(ctx,raw,key)
+            if value==nil then return false,problem end
+            if settings[key]~=nil then settings[key]=value else pose[key]=value end
+        end
+    end
+    if settings.count%1~=0 or settings.count<1 then return false,"count must be a positive integer" end
+    if settings.lifetime<=0 or settings.size<=0 or settings.spread<0 then return false,"lifetime and size must be positive and spread nonnegative" end
+    if settings.loop~=0 and settings.loop~=1 then return false,"loop must be 0 or 1" end
+    if object and object.gpu_particles.count==settings.count then
+        pose.vertices,pose.triangles,pose.uvs=object.vertices,object.triangles,object.uvs
+    else
+        pose.vertices,pose.triangles,pose.uvs=WORLD3D_PARTICLES.mesh(settings.count)
+    end
+    settings.started=engine_tick_now_ms()
+    local version=object and object.geometry_version or 0
+    pose.gpu_particles,pose.geometry_version=settings,pose.vertices==(object and object.vertices) and version or version+1
+    if object then
+        for key,value in pairs(pose) do object[key]=value end
+    else
+        world.objects[name]=pose
+        world.order[#world.order+1]=name
+    end
+    world.has_gpu_particles=true
+    world.version=world.version+1
+    return true
+end
+WORLD3D_NAV={}
+function WORLD3D_NAV.build(world,surfaces,slope)
+    local faces,edges={},{}
+    local minimum=math.cos(math.rad(slope))
+    local function key(p)
+        return string.format("%.6f,%.6f,%.6f",p.x+0,p.y+0,p.z+0)
+    end
+    local function add(a,b,c)
+        local ux,uy,uz=b.x-a.x,b.y-a.y,b.z-a.z
+        local vx,vy,vz=c.x-a.x,c.y-a.y,c.z-a.z
+        local nx,ny,nz=uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx
+        if ny<=0 or ny<minimum*math.sqrt(nx*nx+ny*ny+nz*nz) then return end
+        local face={a=a,b=b,c=c,links={},index=#faces+1}
+        faces[#faces+1]=face
+        for _,edge in ipairs({{a,b},{b,c},{c,a}}) do
+            local ka,kb=key(edge[1]),key(edge[2])
+            if ka>kb then ka,kb=kb,ka end
+            local edge_key=ka.."/"..kb
+            local list=edges[edge_key] or {}
+            local midpoint={x=(edge[1].x+edge[2].x)/2,y=(edge[1].y+edge[2].y)/2,z=(edge[1].z+edge[2].z)/2}
+            for _,neighbor in ipairs(list) do
+                neighbor.links[#neighbor.links+1]={index=face.index,point=midpoint}
+                face.links[#face.links+1]={index=neighbor.index,point=midpoint}
+            end
+            list[#list+1]=face
+            edges[edge_key]=list
+        end
+    end
+    local seen={}
+    for _,name in ipairs(surfaces) do
+        local object=world.objects[name]
+        if not object or object.gpu_particles then return nil,"No navigation surface named '"..tostring(name).."'" end
+        if not seen[name] then
+            seen[name]=true
+            local right,up,back=WORLD3D_VISUAL.axes(object)
+            local function transform(v)
+                local x,y,z=v[1]*object.width,v[2]*object.height,v[3]*object.depth
+                return {x=object.x+x*right[1]+y*up[1]+z*back[1],
+                        y=object.y+x*right[2]+y*up[2]+z*back[2],
+                        z=object.z+x*right[3]+y*up[3]+z*back[3]}
+            end
+            if object.kind=="box" then
+                local a,b=transform({-.5,.5,-.5}),transform({.5,.5,-.5})
+                local c,d=transform({-.5,.5,.5}),transform({.5,.5,.5})
+                add(a,c,b);add(b,c,d)
+            elseif object.kind=="mesh" and object.vertices and object.triangles then
+                local vertices={}
+                for i,v in ipairs(object.vertices) do vertices[i]=transform(v) end
+                for i=1,#object.triangles,3 do
+                    add(vertices[object.triangles[i]],vertices[object.triangles[i+1]],vertices[object.triangles[i+2]])
+                end
+            else return nil,"Navigation surfaces must be boxes or meshes" end
+        end
+    end
+    if #faces==0 then return nil,"No upward-facing navigation triangles meet the slope limit" end
+    return faces
+end
+function WORLD3D_NAV.point(value)
+    if type(value)~="table" then return end
+    local x,y,z=value.x or value[1],value.y or value[2],value.z or value[3]
+    for _,n in ipairs({x or false,y or false,z or false}) do
+        if type(n)~="number" or n~=n or math.abs(n)==math.huge then return end
+    end
+    return {x=x,y=y,z=z}
+end
+function WORLD3D_NAV.argument(ctx,raw)
+    if not raw then return end
+    if raw:sub(1,1)=="{" or raw:sub(1,1)=="[" then return parse_table_literal(ctx,raw) end
+    return resolve_path(ctx,raw)
+end
+function WORLD3D_NAV.steer(agent,target,neighbors,speed,horizon)
+    local at,goal=WORLD3D_NAV.point(agent),WORLD3D_NAV.point(target)
+    if not at or not goal or type(neighbors)~="table" then return nil,"steer needs agent, target, and neighbor records" end
+    local function number(record,key,default)
+        local value=record[key]
+        if value==nil then return default end
+        if type(value)=="number" and value==value and math.abs(value)<math.huge then return value end
+    end
+    local radius=number(agent,"radius",.5)
+    if not radius or radius<=0 then return nil,"agent radius must be positive" end
+    local dx,dz=goal.x-at.x,goal.z-at.z
+    local length=math.sqrt(dx*dx+dz*dz)
+    local scaled=length>0 and math.min(speed/length,1/horizon) or 0
+    local vx,vz=dx*scaled,dz*scaled
+    local ax,az,blocked=0,0,false
+    for _,neighbor in ipairs(neighbors) do
+        local p=WORLD3D_NAV.point(neighbor)
+        if not p then return nil,"neighbor must include an x,y,z point" end
+        local r=number(neighbor,"radius",.5)
+        local nx,nz=number(neighbor,"vx",0),number(neighbor,"vz",0)
+        if not r or r<=0 or not nx or not nz then return nil,"invalid neighbor radius or velocity" end
+        if (agent.id==nil or agent.id~=neighbor.id) and math.abs(p.y-at.y)<radius+r then
+            local x,z=at.x-p.x,at.z-p.z
+            local rvx,rvz=vx-nx,vz-nz
+            local squ=rvx*rvx+rvz*rvz
+            local time=squ>0 and math.max(0,math.min(horizon,-(x*rvx+z*rvz)/squ)) or 0
+            local ox,oz=x+rvx*time,z+rvz*time
+            local clearance=radius+r
+            local distance=math.sqrt(ox*ox+oz*oz)
+            if distance<clearance then
+                blocked=true
+                if distance<1e-6 then
+                    if squ>1e-8 then ox,oz,distance=-rvz,rvx,math.sqrt(squ)
+                    else ox,oz,distance=p.x>=at.x and -1 or 1,0,1 end
+                end
+                local strength=(clearance-math.sqrt((x+rvx*time)^2+(z+rvz*time)^2))/math.max(.05,horizon-time)
+                ax,az=ax+ox/distance*strength,az+oz/distance*strength
+            end
+        end
+    end
+    vx,vz=vx+ax,vz+az
+    local final=math.sqrt(vx*vx+vz*vz)
+    if final>speed then vx,vz=vx*speed/final,vz*speed/final end
+    return {x=vx,y=0,z=vz,avoiding=blocked and 1 or 0}
+end
+function WORLD3D_NAV.locate(faces,point)
+    local selected,projected,distance
+    for _,face in ipairs(faces) do
+        local a,b,c=face.a,face.b,face.c
+        local ux,uz,vx,vz=b.x-a.x,b.z-a.z,c.x-a.x,c.z-a.z
+        local dx,dz=point.x-a.x,point.z-a.z
+        local determinant=ux*vz-uz*vx
+        local u,v=(dx*vz-dz*vx)/determinant,(ux*dz-uz*dx)/determinant
+        if u>=-1e-8 and v>=-1e-8 and u+v<=1+1e-8 then
+            local y=a.y+u*(b.y-a.y)+v*(c.y-a.y)
+            local offset=math.abs(y-point.y)
+            if not distance or offset<distance then
+                selected,projected,distance=face,{x=point.x,y=y,z=point.z},offset
+            end
+        end
+    end
+    return selected,projected
+end
+function WORLD3D_NAV.route(faces,start,goal)
+    local first,origin=WORLD3D_NAV.locate(faces,start)
+    local last,destination=WORLD3D_NAV.locate(faces,goal)
+    if not first or not last then return {} end
+    local queue,previous,index={first},{[first]=false},1
+    while queue[index] do
+        local face=queue[index]
+        if face==last then
+            local route,reverse={origin},{destination}
+            while previous[face] do
+                local edge=previous[face]
+                reverse[#reverse+1]=world3d_copy(edge.point)
+                face=edge.from
+            end
+            for i=#reverse,1,-1 do route[#route+1]=reverse[i] end
+            return route
+        end
+        index=index+1
+        for _,edge in ipairs(face.links) do
+            local neighbor=faces[edge.index]
+            if previous[neighbor]==nil then
+                previous[neighbor]={from=face,point=edge.point}
+                queue[#queue+1]=neighbor
+            end
+        end
+    end
+    return {}
+end
+function WORLD3D_NAV.surface_revision(world,surfaces)
+    local parts={}
+    for i,name in ipairs(surfaces) do
+        local o=world.objects[name]
+        parts[i]=o and table.concat({tostring(o.vertices),tostring(o.triangles),o.geometry_version or 0,
+            o.x,o.y,o.z,o.pitch,o.yaw,o.roll,o.width,o.height,o.depth},":") or "missing"
+    end
+    return table.concat(parts,";")
+end
+
+function WORLD3D_NAV.configure(ctx,world,fields,publish)
+    local name,why=world3d_name(ctx,fields.name)
+    if not name then return false,why end
+    world.agents=world.agents or {}
+    local existing=world.agents[name]
+    local mode=fields.mode or "move"
+    if mode=="status" then
+        if not publish then return false,"agent status needs -> | variable" end
+        return publish({state=existing and existing.state or "missing",waypoint=existing and existing.waypoint or 0,
+                        plans=existing and existing.plans or 0})
+    end
+    if mode=="remove" then world.agents[name]=nil;return true end
+    if mode=="stop" then
+        if existing then existing.goal=nil;existing.route=nil;existing.vx,existing.vz=0,0;existing.state="stopped" end
+        return true
+    end
+    if mode~="move" then return false,"agent mode must be move, stop, remove, or status" end
+    if not world.objects[name] and not (world.imports and world.imports[name]) then return false,"No agent object named '"..name.."'" end
+    local config={speed=3,radius=.4,offset=0,horizon=.8,plans=0}
+    if existing then for key in pairs(config) do config[key]=existing[key] end;config.mesh,config.goal=existing.mesh,existing.goal end
+    if fields.mesh then
+        config.mesh,why=world3d_name(ctx,fields.mesh)
+        if not config.mesh then return false,why end
+    end
+    if not config.mesh then return false,"agent needs a navigation mesh name" end
+    if fields.goal then config.goal=WORLD3D_NAV.point(WORLD3D_NAV.argument(ctx,fields.goal)) end
+    if not config.goal then return false,"agent needs a goal with x,y,z" end
+    for _,key in ipairs({"speed","radius","offset","horizon"}) do
+        if fields[key] then
+            config[key],why=world3d_number(ctx,fields[key],key)
+            if not config[key] then return false,why end
+        end
+    end
+    if config.speed<=0 or config.radius<=0 or config.horizon<=0 then return false,"speed, radius and horizon must be positive" end
+    config.route,config.waypoint,config.state,config.retry=nil,0,"planning",0
+    world.agents[name]=config
+    if publish then return publish({state=config.state,waypoint=config.waypoint,plans=config.plans}) end
+    return true
+end
+
+function WORLD3D_NAV.advance(ctx,world,seconds,selected)
+    if not world.agents or not next(world.agents) then return true end
+    local objects,names,records,updates,checked={},{},{},{},{}
+    for name,agent in pairs(world.agents) do
+        local group=world.imports and world.imports[name]
+        local object=world.objects[name] or group and world.objects[group[1]]
+        if not object then world.agents[name]=nil
+        else
+            if not selected or selected[name] then names[#names+1]=name end
+            objects[name]=object
+            records[#records+1]={id=name,x=object.x,y=object.y-agent.offset,z=object.z,radius=agent.radius,
+                                vx=agent.vx or 0,vz=agent.vz or 0}
+        end
+    end
+    table.sort(names)
+    for _,name in ipairs(names) do
+        local a,o=world.agents[name],objects[name]
+        local mesh=a.goal and world.navigation and world.navigation[a.mesh]
+        if mesh and not checked[mesh] then
+            local key=WORLD3D_NAV.surface_revision(world,mesh.surfaces)
+            if key~=mesh.key then
+                mesh.key=key
+                mesh.faces=WORLD3D_NAV.build(world,mesh.surfaces,mesh.slope) or {}
+                mesh.revision=mesh.revision+1
+            end
+            checked[mesh]=true
+        end
+        a.retry=math.max(0,(a.retry or 0)-seconds)
+        if a.goal and not mesh then a.state="waiting";a.vx,a.vz=0,0 end
+        if mesh then
+            local pos={id=name,x=o.x,y=o.y-a.offset,z=o.z,radius=a.radius}
+            if a.mesh_serial~=mesh.serial or a.revision~=mesh.revision or (a.route==nil and a.retry==0 and a.state~="arrived") then
+                a.route=WORLD3D_NAV.route(mesh.faces,pos,a.goal)
+                a.waypoint,a.plans,a.revision,a.mesh_serial=2,a.plans+1,mesh.revision,mesh.serial
+                a.state=#a.route>1 and "moving" or "blocked"
+                if #a.route==0 then a.route=nil;a.retry=.5 end
+            end
+            local target=a.route and a.route[a.waypoint]
+            local tolerance=math.max(.015,a.speed*seconds)
+            -- A close portal is consumed before steering toward the next triangle.
+            while target and (target.x-pos.x)^2+(target.z-pos.z)^2<=tolerance^2 do
+                a.waypoint=a.waypoint+1
+                local next_point=a.route[a.waypoint]
+                if not next_point then
+                    updates[#updates+1]={name=name,x=target.x,y=target.y+a.offset,z=target.z}
+                    a.state,a.route,a.vx,a.vz="arrived",nil,0,0
+                end
+                target=next_point
+            end
+            if target then
+                local velocity=WORLD3D_NAV.steer(pos,target,records,a.speed,a.horizon)
+                local dx,dz=velocity.x*seconds,velocity.z*seconds
+                local _,mid=WORLD3D_NAV.locate(mesh.faces,{x=pos.x+dx*.5,y=pos.y,z=pos.z+dz*.5})
+                local _,at=WORLD3D_NAV.locate(mesh.faces,{x=pos.x+dx,y=mid and mid.y or pos.y,z=pos.z+dz})
+                if not (mid and at) or dx*dx+dz*dz<1e-12 then
+                    a.stalled=(a.stalled or 0)+seconds
+                    a.vx,a.vz=0,0
+                    if a.stalled>.5 then a.state,a.route,a.retry="blocked",nil,.15 end
+                else
+                    a.stalled,a.vx,a.vz=0,velocity.x,velocity.z
+                    updates[#updates+1]={name=name,x=at.x,y=at.y+a.offset,z=at.z}
+                end
+            end
+        end
+    end
+    return world3d_apply_updates(ctx,world,updates)
+end
+engine["world3d"] = function(ctx, state, args, identity, destination)
+    if not identity and (args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('world3d',args)) then
         return INPUT_EVENTS.register(ctx,args,'world3d')
     end
     local action = tostring(args[1] or ""):lower()
+    if action=="light" then action="spotlight" end
+    local first=2
+    if identity then
+        if action:match("^%s*[%a_][%w_]*%s*:") then action,first="set",1 end
+        if not world3d_reference_actions[action] then
+            return false,"World3D Error: Use object attributes, set, get, bounds, or remove"
+        end
+    end
     local allowed = world3d_allowed[action]
     if not allowed then
         return false, "World3D Error: Unknown action '" .. action .. "'"
@@ -8070,8 +9907,17 @@ engine["world3d"] = function(ctx, state, args)
     if action == "use" and #args == 2 and not tostring(args[2]):find(":", 1, true) then
         fields = {name=tostring(args[2])}
     else
-        fields, parse_error = world3d_parse_fields(args, allowed, action)
+        fields, parse_error = world3d_parse_fields(args, allowed, action, first)
         if not fields then return false, "World3D Error: " .. parse_error end
+    end
+    if identity then
+        if fields.name then return false,"World3D Error: Object references already identify a name" end
+        if destination then
+            if not allowed.into then return false,"World3D Error: This object action does not return data" end
+            if fields.into then return false,"World3D Error: Use either into: or ->, not both" end
+            fields.into=destination
+        end
+        fields.name='"'..identity.name..'"'
     end
     if fields.mode and resolve_command_text then
         local value,why=resolve_command_text(ctx,fields.mode)
@@ -8094,8 +9940,124 @@ engine["world3d"] = function(ctx, state, args)
     end
     local selected = ctx.world3d_selected
     local world = ctx.world3d_build_world or (selected and world3d_worlds[selected])
+    if identity then
+        world=world3d_worlds[identity.renderer]
+        if not world or world~=identity.world or not identity.object or world.objects[identity.name]~=identity.object then
+            return false,"World3D Error: Reference to '"..identity.name.."' has expired; look up the object again"
+        end
+    end
     if not world then
         return false, "World3D Error: Create a 3D renderer first with !renderer | create | kind:3d"
+    end
+    if action=="particles" then
+        local valid,problem=WORLD3D_PARTICLES.configure(ctx,world,fields)
+        if not valid then return false,"World3D Error: "..problem end
+        return true
+    end
+    if action=="environment" then
+        local value=world3d_copy(world.environment or WORLD3D_VISUAL.environment_defaults)
+        if fields.texture and fields.clear_texture then return false,"World3D Error: choose texture or clear_texture" end
+        for key,raw in pairs(fields) do
+            if key=="texture" then
+                local path,why=world3d_file_path(ctx,raw)
+                if not path then return false,"World3D Error: "..why end
+                local file=io.open(path,"rb")
+                if not file then return false,"World3D Error: environment texture file not found" end
+                file:close();value.texture_path=path
+            elseif key=="clear_texture" then
+                local clear=resolve_path(ctx,raw)
+                if clear==true then value.texture_path=nil
+                else return false,"World3D Error: clear_texture must be true" end
+            else
+                local parsed,why=world3d_number(ctx,raw,key)
+                if not parsed then return false,"World3D Error: "..why end
+                if key=="intensity" and parsed>1 then return false,"World3D Error: environment intensity must be 0 to 1" end
+                value[key]=parsed
+            end
+        end
+        world.environment=value
+        world.version=world.version+1
+        return true
+    end
+    if action=="steer" then
+        if not publish then return false,"World3D Error: steer needs -> | variable" end
+        local speed,why=world3d_number(ctx,fields.speed or "3","speed")
+        if not speed then return false,"World3D Error: "..why end
+        local horizon,problem=world3d_number(ctx,fields.horizon or "1","horizon")
+        if not horizon then return false,"World3D Error: "..problem end
+        if speed<0 or horizon<=0 then return false,"World3D Error: speed must be nonnegative and horizon positive" end
+        local value,error_message=WORLD3D_NAV.steer(WORLD3D_NAV.argument(ctx,fields.agent),
+            WORLD3D_NAV.argument(ctx,fields.target),WORLD3D_NAV.argument(ctx,fields.neighbors or "[]"),speed,horizon)
+        if not value then return false,"World3D Error: "..error_message end
+        return publish(value)
+    end
+    if action=="agent" then
+        local ok,problem=WORLD3D_NAV.configure(ctx,world,fields,publish)
+        return ok,problem and "World3D Error: "..problem or nil
+    end
+    if action=="agents" then
+        local seconds,why=world3d_number(ctx,fields.seconds or "tick","seconds")
+        if not seconds or seconds<0 then return false,"World3D Error: "..(why or "seconds must be nonnegative") end
+        if seconds==0 then return true end
+        local selected
+        if fields.names then
+            local names=WORLD3D_NAV.argument(ctx,fields.names)
+            if type(names)~="table" or is_fatal(names) then return false,"World3D Error: names needs an array" end
+            selected={}
+            for _,name in ipairs(names) do
+                if type(name)~="string" then return false,"World3D Error: agent names must be strings" end
+                selected[name]=true
+            end
+        end
+        return WORLD3D_NAV.advance(ctx,world,seconds,selected)
+    end
+    if action=="navmesh" or action=="navigate" then
+        local name,why=world3d_name(ctx,fields.name)
+        if not name then return false,"World3D Error: "..why end
+        world.navigation=world.navigation or {}
+        if action=="navmesh" then
+            if fields.delete then
+                if resolve_path(ctx,fields.delete)~=true then return false,"World3D Error: delete must be true" end
+                world.navigation[name]=nil
+                return true
+            end
+            local raw=fields.surfaces
+            local surfaces=raw and (raw:sub(1,1)=="[" and parse_table_literal(ctx,raw) or resolve_path(ctx,raw))
+            if type(surfaces)~="table" or is_fatal(surfaces) or #surfaces==0 then
+                return false,"World3D Error: surfaces needs an array of object names"
+            end
+            local slope=45
+            if fields.slope then
+                slope,why=world3d_number(ctx,fields.slope,"slope")
+                if not slope then return false,"World3D Error: "..why end
+            end
+            if slope<0 or slope>=90 then return false,"World3D Error: slope must be in [0,90)" end
+            local mesh,problem=WORLD3D_NAV.build(world,surfaces,slope)
+            if not mesh then return false,"World3D Error: "..problem end
+            world.nav_serial=(world.nav_serial or 0)+1
+            world.navigation[name]={faces=mesh,surfaces=world3d_copy(surfaces),slope=slope,
+                                   key=WORLD3D_NAV.surface_revision(world,surfaces),revision=0,serial=world.nav_serial}
+            return true
+        end
+        local mesh=world.navigation[name]
+        if not mesh then return false,"World3D Error: No navmesh named '"..name.."'" end
+        if not publish then return false,"World3D Error: navigate needs -> | variable" end
+        local start=WORLD3D_NAV.point(WORLD3D_NAV.argument(ctx,fields.start))
+        local goal=WORLD3D_NAV.point(WORLD3D_NAV.argument(ctx,fields.goal))
+        if not start or not goal then return false,"World3D Error: navigate needs start and goal {x,y,z} points" end
+        return publish(WORLD3D_NAV.route(mesh.faces,start,goal))
+    end
+    if action=="parent" or action=="unparent" then
+        local name,why=world3d_name(ctx,fields.name)
+        if not name then return false,"World3D Error: "..why end
+        local parent
+        if action=="parent" then
+            parent,why=world3d_name(ctx,fields.parent)
+            if not parent then return false,"World3D Error: parent needs parent:ExistingObject ("..why..")" end
+        end
+        local ok,problem=WORLD3D_PARENTING.link_names(world,name,parent)
+        if ok then world.version=world.version+1 end
+        return ok,problem
     end
     if action=="stats" then
         if not fields.into then return false,"World3D Error: stats needs into:variable or -> | variable" end
@@ -8199,7 +10161,40 @@ engine["world3d"] = function(ctx, state, args)
             return publish({clip=playback.clip or "",
                 time=playback.time,playing=playback.playing and 1 or 0,
                 loop=playback.loop and 1 or 0,speed=playback.speed,
-                pose_time=model.pose_time or 0,pending=model.animation_job and 1 or 0})
+                pose_time=model.pose_time or 0,pending=model.animation_job and 1 or 0,
+                blending=playback.blend and 1 or 0})
+        end
+        if mode=="mix" then
+            local first,why=world3d_name(ctx,fields.clip)
+            if not first then return false,"World3D Error: mix needs clip ("..why..")" end
+            local second,problem=world3d_name(ctx,fields.to)
+            if not second then return false,"World3D Error: mix needs to ("..problem..")" end
+            local from,to=model.clips[first],model.clips[second]
+            if not from or not to then return false,"World3D Error: mix needs two existing clips" end
+            local weight,weight_error=world3d_number(ctx,fields.weight or "0.5","weight")
+            if not weight or weight<0 or weight>1 then
+                return false,"World3D Error: "..(weight_error or "mix weight must be between 0 and 1")
+            end
+            local phase,phase_error=world3d_number(ctx,fields.phase or "0","phase")
+            if not phase or phase<0 or phase>1 then
+                return false,"World3D Error: "..(phase_error or "mix phase must be between 0 and 1")
+            end
+            local first_time=phase*from.duration
+            local ok,message
+            if weight==0 then
+                ok,message=pcall(world3d_animation_apply,world,model,from,first_time)
+            else
+                local previous=weight<1 and world3d_animation_pose(model,from,first_time) or nil
+                ok,message=pcall(world3d_animation_apply,world,model,to,phase*to.duration,nil,previous,weight)
+            end
+            if not ok then return false,"World3D Error: "..tostring(message) end
+            model.animation_job,model.animation_dirty=nil,false
+            playback.clip,playback.time,playback.playing=first,first_time,false
+            playback.blend,playback._ending=nil,nil
+            return true
+        end
+        if fields.to or fields.weight or fields.phase then
+            return false,"World3D Error: to, weight, and phase are used with animation mix"
         end
         -- Explicit controls invalidate any unfinished automatic pose. It must
         -- never overwrite a later seek, stopped pose, or changed clip.
@@ -8212,12 +10207,13 @@ engine["world3d"] = function(ctx, state, args)
         if mode=="stop" then
             playback.playing=false
             playback.time=0
+            playback.blend=nil
             local ok,why=pcall(world3d_animation_apply,world,model,nil,0)
             if not ok then return false,"World3D Error: "..tostring(why) end
             return true
         end
         if mode~="play" and mode~="resume" and mode~="seek" then
-            return false,"World3D Error: animate mode must be play, resume, pause, stop, seek, list, or status"
+            return false,"World3D Error: animate mode must be play, resume, pause, stop, seek, mix, list, or status"
         end
         local clip_name=playback.clip or (model.clip_order and model.clip_order[1])
         if fields.clip then
@@ -8264,12 +10260,23 @@ engine["world3d"] = function(ctx, state, args)
         if clip.duration>0 then
             time=loop and time%clip.duration or math.min(time,clip.duration)
         else time=0 end
+        local blend
+        if fields.blend then
+            if mode~="play" then return false,"World3D Error: blend is used with animation play" end
+            local seconds,why=world3d_number(ctx,fields.blend,"time")
+            if not seconds or seconds<0 then return false,"World3D Error: "..tostring(why or "blend must be nonnegative") end
+            if seconds>0 and model.render_pose then blend={pose=model.render_pose,duration=seconds,elapsed=0} end
+        elseif mode=="resume" and clip_name==playback.clip and not fields.time then
+            blend=playback.blend
+        end
         model.animation_job=nil
         model.animation_dirty=false
-        local ok,why=pcall(world3d_animation_apply,world,model,clip,time)
+        local ok,why=pcall(world3d_animation_apply,world,model,clip,time,nil,blend and blend.pose,
+            blend and math.min(1,blend.elapsed/blend.duration))
         if not ok then return false,"World3D Error: "..tostring(why) end
         playback.clip,playback.time=clip_name,time
         playback.speed,playback.loop=speed,loop
+        playback.blend=blend
         if mode=="play" or mode=="resume" then playback.playing=true end
         return true
     end
@@ -8298,6 +10305,17 @@ engine["world3d"] = function(ctx, state, args)
             return false, "World3D Error: restore needs a world3d snapshot"
         end
         local replacement=world3d_copy(saved)
+        if replacement.hierarchy then
+            local graph=replacement.hierarchy
+            if type(graph)~="table" or type(graph.parents)~="table" then
+                return false,"World3D Error: invalid hierarchy in snapshot"
+            end
+            replacement.hierarchy=nil
+            for child,parent in pairs(graph.parents) do
+                local ok,why=WORLD3D_PARENTING.link(replacement,child,parent)
+                if not ok then return false,why end
+            end
+        end
         replacement.width,replacement.height=world.width,world.height
         replacement.version=world.version+1
         replacement.edits=nil
@@ -8329,6 +10347,7 @@ engine["world3d"] = function(ctx, state, args)
         else
             world.objects[new_name]=target
             world.objects[name]=nil
+            WORLD3D_PARENTING.rename(world,name,new_name)
             for _,model in pairs(world.animations or {}) do
                 for _,binding in ipairs(model.bindings) do
                     if binding.name==name then
@@ -8350,6 +10369,31 @@ engine["world3d"] = function(ctx, state, args)
         end
         world.version=world.version+1
         return true
+    end
+    if action == "ref" then
+        local name,why=world3d_name(ctx,fields.name)
+        if not name then return false,"World3D Error: "..why end
+        if not publish then return false,"World3D Error: ref needs -> | variable or into:variable" end
+        local object=world.objects[name]
+        if not object then return false,"World3D Error: No object named '"..name.."'" end
+        local ref={name=name}
+        local ok,err=publish(ref)
+        if not ok then return false,err end
+        ctx.world3d_references=ctx.world3d_references or setmetatable({},{__mode="k"})
+        ctx.world3d_references[ref]=setmetatable({name=name,renderer=selected,world=world,object=object},{__mode="v"})
+        return true
+    end
+    if action=="pose" then
+        local name,why=world3d_name(ctx,fields.name)
+        if not name then return false,"World3D Error: "..why end
+        if not publish then return false,"World3D Error: pose needs -> | variable" end
+        local group=world.imports and world.imports[name]
+        local object=world.objects[name] or (group and world.objects[group[1]])
+        local result={exists=object and 1 or 0}
+        if object then
+            for _,field in ipairs(world3d_properties) do result[field]=object[field] end
+        end
+        return publish(result)
     end
     if action == "get" then
         local name, name_error = world3d_name(ctx, fields.name)
@@ -8380,7 +10424,7 @@ engine["world3d"] = function(ctx, state, args)
         end
         local object=world.objects[name]
         if not object then return false,"World3D Error: No object named '" .. name .. "'" end
-        return publish(world3d_screen_bounds(world,object))
+        return publish(world3d_screen_bounds(world,object,name))
     end
     if action == "pick" then
         if not (fields.x and fields.y and fields.into) then
@@ -8415,7 +10459,7 @@ engine["world3d"] = function(ctx, state, args)
             return import_result(false,"World3D Error: import supports .obj, .gltf, or .glb")
         end
         local placement={}
-        for _,key in ipairs({"x","y","z","scale"}) do
+        for _,key in ipairs({"x","y","z","scale","yaw","pitch","roll","red","green","blue","pbr","metallic","roughness","emission"}) do
             if fields[key] then
                 local value,why=world3d_number(ctx,fields[key],key)
                 if not value then return import_result(false,"World3D Error: " .. why) end
@@ -8453,14 +10497,31 @@ engine["world3d"] = function(ctx, state, args)
         end
         for i,part in ipairs(parts) do
             local color=part.color or {200,200,200}
+            if placement.pbr==1 and part.linear_color then
+                color={}
+                for channel=1,3 do color[channel]=255*math.max(0,math.min(1,part.linear_color[channel]))^(1/2.2) end
+            end
             world.objects[names[i]]={kind="mesh",vertices=part.vertices,
                 triangles=part.triangles,uvs=part.uvs,
                 texture_path=part.texture_path,texture_bytes=part.texture_bytes,
                 texture_mime=part.texture_mime,geometry_version=initial_pose_ready and 2 or 1,
                 x=placement.x or 0,y=placement.y or 0,z=placement.z or 0,
                 width=placement.scale or 1,height=placement.scale or 1,
-                depth=placement.scale or 1,visible=1,yaw=0,pitch=0,roll=0,
-                red=color[1],green=color[2],blue=color[3]}
+                depth=placement.scale or 1,visible=1,yaw=placement.yaw or 0,
+                pitch=placement.pitch or 0,roll=placement.roll or 0,
+                red=placement.red or color[1],green=placement.green or color[2],blue=placement.blue or color[3]}
+            local object=world.objects[names[i]]
+            object.pbr,object.emission,object.cast_shadow=placement.pbr,placement.emission,placement.cast_shadow
+            object.opacity=placement.opacity or part.opacity
+            object.gltf_alpha,object.alpha_factor,object.alpha_cutoff,object.alpha_blend=
+                part.gltf_alpha,part.alpha_factor,part.alpha_cutoff,part.alpha_blend
+            object.gltf_maps,object.gltf_emission,object.occlusion_strength=
+                part.gltf_maps,part.gltf_emission,part.occlusion_strength
+            if object.opacity~=nil then world._transparent=true end
+            object.normal_path,object.normal_bytes,object.normal_mime,object.normal_scale=
+                part.normal_path,part.normal_bytes,part.normal_mime,placement.normal_scale or part.normal_scale
+            object.metallic=placement.metallic or (placement.pbr==1 and part.metallic or nil)
+            object.roughness=placement.roughness or (placement.pbr==1 and part.roughness or nil)
             world.order[#world.order+1]=names[i]
         end
         if model then
@@ -8498,6 +10559,10 @@ engine["world3d"] = function(ctx, state, args)
             end
         end
         world.version=world.version+1
+        if #names>1 then
+            world.imports=world.imports or {}
+            world.imports[name]=world3d_copy(names)
+        end
         return import_result(true,nil,names)
     end
     if action == "save" or action == "load" or action == "export" then
@@ -8514,7 +10579,7 @@ engine["world3d"] = function(ctx, state, args)
             local content,read_error=world3d_read_asset(path)
             if not content then return file_result(false,"World3D Error: " .. read_error) end
             local replacement,parse_error=world3d_parse_model(ctx,content,
-                world.width,world.height)
+                world.width,world.height,path:match("^(.*[/\\])"))
             if not replacement then return file_result(false,"World3D Error: " .. parse_error) end
             world3d_cancel_builds(world)
             world3d_worlds[selected]=replacement
@@ -8529,6 +10594,7 @@ engine["world3d"] = function(ctx, state, args)
     if action == "clear" then
         world3d_cancel_builds(world)
         world.order, world.objects = {}, {}
+        world.hierarchy,world.imports,world.navigation,world.has_gpu_particles,world.agents=nil,nil,nil,nil,nil
         world.edits = {}
         world.animations = {}
         world.version = world.version + 1
@@ -8544,6 +10610,7 @@ engine["world3d"] = function(ctx, state, args)
         if not world.objects[name] then
             return false, "World3D Error: No object named '" .. tostring(name or "") .. "'"
         end
+        WORLD3D_PARENTING.remove(world,name)
         world.objects[name] = nil
         if world.edits then world.edits[name] = nil end
         for model_name,model in pairs(world.animations or {}) do
@@ -8683,11 +10750,16 @@ engine["world3d"] = function(ctx, state, args)
         end
         return true
     end
-    local target, new_object_name, object_name
+    local target, new_object_name, object_name, light_name
     if action == "camera" then
         target = world.camera
     elseif action == "spotlight" then
-        target = world.spotlight
+        if fields.name then
+            local why
+            light_name,why=world3d_name(ctx,fields.name)
+            if not light_name then return false,"World3D Error: "..why end
+            target=world.lights and world.lights[light_name] or world3d_new_world().spotlight
+        else target = world.spotlight end
     elseif action == "background" then
         target = world.background
     else
@@ -8712,9 +10784,15 @@ engine["world3d"] = function(ctx, state, args)
     -- Validate the entire update before changing a live camera or object.
     local changes = {}
     for field, raw in pairs(fields) do
-        if field ~= "name" and field ~= "vertices" and field ~= "triangles" and
+        if field=="type" and action=="spotlight" then
+            local shape=tostring(resolve_command_text(ctx,raw) or ""):lower()
+            if shape~="spot" and shape~="point" and shape~="directional" then
+                return false,"World3D Error: light type must be spot, point, or directional"
+            end
+            changes.type=shape
+        elseif field ~= "name" and field ~= "vertices" and field ~= "triangles" and
            field ~= "uvs" and field ~= "texture" and field ~= "image" and field ~= "mime" and
-           field ~= "into" and field~="view" then
+           field ~= "into" and field~="view" and field~="normal" and field~="normal_image" and field~="normal_mime" then
             local value, number_error = world3d_number(ctx, raw, field)
             if value == nil then return false, "World3D Error: " .. number_error end
             changes[field] = value
@@ -8785,6 +10863,26 @@ engine["world3d"] = function(ctx, state, args)
             end
             changes.texture_mime=mime
         end
+        if fields.normal and fields.normal_image then return false,"World3D Error: use either normal or normal_image" end
+        if fields.normal or fields.normal_image then
+            if not (changes.uvs or (not changing_vertices and target.uvs)) then return false,"World3D Error: normal map needs uvs" end
+            if fields.normal then
+                local path,why=world3d_file_path(ctx,fields.normal)
+                if not path then return false,"World3D Error: "..why end
+                local file=io.open(path,"rb")
+                if not file then return false,"World3D Error: normal map file not found" end
+                file:close()
+                changes.normal_path,changes.normal_bytes=path,false
+            else
+                local raw=resolve_path(ctx,fields.normal_image)
+                if type(raw)~="string" then return false,"World3D Error: normal_image needs base64 text" end
+                local bytes,why=world3d_base64(raw)
+                if not bytes then return false,"World3D Error: "..why end
+                local mime=fields.normal_mime and resolve_path(ctx,fields.normal_mime) or "image/png"
+                if mime~="image/png" and mime~="image/jpeg" then return false,"World3D Error: normal_mime must be image/png or image/jpeg" end
+                changes.normal_bytes,changes.normal_path,changes.normal_mime=bytes,false,mime
+            end
+        end
         if (fields.texture or fields.image) and not (changes.uvs or target.uvs) then
             return false,"World3D Error: texture needs uvs"
         end
@@ -8793,10 +10891,13 @@ engine["world3d"] = function(ctx, state, args)
         end
         if changes.unlit and changes.unlit~=0 and changes.unlit~=1 then return false,"World3D Error: unlit must be 0 or 1" end
     end
-    local changed=new_object_name~=nil
-    for field, value in pairs(changes) do
-        if target[field]~=value then target[field]=value;changed=true end
+    local prepared={{name=object_name,target=target,values=changes}}
+    if world.hierarchy and not new_object_name and object_name then
+        local planned,why=WORLD3D_PARENTING.prepare(world,prepared)
+        if not planned then return false,why end
+        prepared=planned
     end
+    local changed=WORLD3D_PARENTING.apply(prepared) or new_object_name~=nil
     if action=="mesh" then
         if fields.view then
             target.view=changes.view or nil
@@ -8806,6 +10907,7 @@ engine["world3d"] = function(ctx, state, args)
         if fields.image then target.texture_path,target.view=nil,nil end
         if fields.vertices and not fields.uvs then
             target.uvs,target.texture_path,target.texture_bytes,target.texture_mime,target.view=nil,nil,nil,nil,nil
+            target.normal_path,target.normal_bytes,target.normal_mime=nil,nil,nil
         end
         if fields.texture or fields.image or fields.vertices or fields.view then
             target.texture_version=(target.texture_version or 0)+1
@@ -8816,10 +10918,456 @@ engine["world3d"] = function(ctx, state, args)
         world.objects[new_object_name] = target
         world.order[#world.order+1] = new_object_name
     end
-    if changed then world.version = world.version + 1 end
+    if light_name then
+        world.lights=world.lights or {}
+        if changed or not world.lights[light_name] then
+            world.lights[light_name]=target
+            world.lights_revision=(world.lights_revision or 0)+1
+            changed=true
+        end
+    end
+    if changed then
+        if target.opacity~=nil then world._transparent=true end
+        world.version = world.version + 1
+    end
     if fields.into then return publish(world3d_copy(target)) end
     return true
 end
+
+-- View blocks compile to ordinary, individually budgeted queue entries. A view
+-- reference pins the resource identity, not its current public name.
+ENGINE_VIEW={aliases={model="import",camera_view="view",light="spotlight"},
+    constructors={box=true,sphere=true,cylinder=true,plane=true,mesh=true,model=true,particles=true,instances=true,light=true,
+                  spotlight=true,camera_view=true,navmesh=true,agent=true},serial=0}
+ENGINE_VIEW.properties={name=true,color=true,scale=true,cast_shadows=true}
+for _,action in ipairs({"set","camera","spotlight","view","particles"}) do
+    for key in pairs(world3d_allowed[action]) do ENGINE_VIEW.properties[key]=true end
+end
+function ENGINE_VIEW.fail(message) return false,"View Error: "..message end
+function ENGINE_VIEW.ref(ctx,value)
+    local program=ctx.native_worker_program or ctx
+    local refs=program.command_references
+    local record=type(value)=="table" and refs and refs[value]
+    return record and record.family=="__view" and record
+end
+function ENGINE_VIEW.lookup(ctx,raw)
+    local _,value=retrieve_scope(ctx.active_scope,raw)
+    return ENGINE_VIEW.ref(ctx,value)
+end
+function ENGINE_VIEW.world(ctx,raw)
+    if raw=="-" then
+        local name=ctx.world3d_selected
+        return world3d_worlds[name],name
+    end
+    local ref=ENGINE_VIEW.lookup(ctx,raw)
+    if not ref or ref.kind~="world" or world3d_worlds[ref.renderer]~=ref.target then
+        return nil,nil,"World reference has expired"
+    end
+    return ref.target,ref.renderer
+end
+function ENGINE_VIEW.bind(ctx,out,world,renderer,kind,name,target)
+    local ref={name=name}
+    local written=update_variable_state(ctx,out,ref)
+    if is_fatal(written) then return false,written.msg end
+    register_command_reference(ctx,ref,"__view",name,target)
+    local record=ENGINE_VIEW.ref(ctx,ref)
+    record.world,record.renderer,record.kind=world,renderer,kind
+    return true
+end
+function ENGINE_VIEW.resource(world,name,wanted)
+    local found={}
+    local function add(kind,target)
+        if target and (not wanted or wanted==kind or wanted=="object" and kind=="model") then
+            found[#found+1]={kind=kind,target=target}
+        end
+    end
+    if world.imports and world.imports[name] then add("model",world.imports[name])
+    elseif wanted=="model" then add("model",world.objects[name])
+    else add("object",world.objects[name]) end
+    add("light",world.lights and world.lights[name])
+    add("camera_view",world.views and world.views[name])
+    add("navmesh",world.navigation and world.navigation[name])
+    -- An agent and its object are two views of the same logical resource.
+    if wanted=="agent" then add("agent",world.agents and world.agents[name]) end
+    if #found>1 then return nil,"Ambiguous resource '"..name.."'; select its kind explicitly" end
+    if #found==0 then return nil,"No "..(wanted or "resource").." named '"..name.."'" end
+    return found[1]
+end
+function ENGINE_VIEW.current(record)
+    local world=record.world
+    if not world or world3d_worlds[record.renderer]~=world or not record.target then return end
+    if record.kind=="world" then return record.name,world end
+    local sources={object=world.objects,model=world.imports,light=world.lights,
+        camera_view=world.views,navmesh=world.navigation,agent=world.agents,camera={camera=world.camera}}
+    local source=sources[record.kind] or {}
+    if record.kind=="model" and world.objects[record.name]==record.target then return record.name,record.target end
+    if source[record.name]==record.target then return record.name,record.target end
+    -- Renaming is rare; ordinary property updates use the direct lookup above.
+    for name,target in pairs(source) do
+        if target==record.target then record.name=name;return name,target end
+    end
+end
+function ENGINE_VIEW.fields(ctx,args,first)
+    local fields={}
+    for i=first or 1,#args do
+        local parts,why=split_named_attribute_group(tostring(args[i]))
+        if not parts then return nil,why end
+        for _,part in ipairs(parts) do
+            local key,value=part:match("^%s*([%a_][%w_]*)%s*:%s*(.-)%s*$")
+            if not key or value=="" then return nil,"Expected named attributes" end
+            key=({cast_shadows="cast_shadow"})[key] or key
+            if fields[key] then return nil,"Duplicate attribute '"..key.."'" end
+            fields[key]=value
+        end
+    end
+    if fields.color then
+        if fields.red or fields.green or fields.blue then return nil,"Use color or red/green/blue" end
+        local color,why=resolve_command_text(ctx,fields.color)
+        if not color then return nil,why end
+        local r,g,b=color:match("^#(%x%x)(%x%x)(%x%x)$")
+        if not r then return nil,"color needs #RRGGBB" end
+        fields.red,fields.green,fields.blue=tostring(tonumber(r,16)),tostring(tonumber(g,16)),tostring(tonumber(b,16))
+        fields.color=nil
+    end
+    return fields
+end
+function ENGINE_VIEW.args(action,fields)
+    local args={action}
+    for key,value in pairs(fields) do args[#args+1]=key..":"..value end
+    return args
+end
+function ENGINE_VIEW.invoke(ctx,state,renderer,action,fields)
+    local previous=ctx.world3d_selected
+    ctx.world3d_selected=renderer
+    local result,why=engine.world3d(ctx,state,ENGINE_VIEW.args(action,fields))
+    ctx.world3d_selected=previous
+    return result,why
+end
+function ENGINE_VIEW.flags(fields)
+    for _,key in ipairs({"visible","enabled","shadow","cast_shadow","pbr","loop","unlit"}) do
+        if fields[key]=="true" then fields[key]="1" elseif fields[key]=="false" then fields[key]="0" end
+    end
+end
+function ENGINE_VIEW.member(ctx,state,args,record,destination)
+    local name,target=ENGINE_VIEW.current(record)
+    if not name then return ENGINE_VIEW.fail("Reference has expired; select the resource again") end
+    if record.kind=="world" then return ENGINE_VIEW.direct(ctx,state,args,record.renderer,destination) end
+    local verb=safe_trim(tostring(args[1] or ""))
+    if target.gpu_particles and (verb=="start" or verb=="stop") then
+        if #args~=1 then return ENGINE_VIEW.fail("Particle start/stop takes no attributes") end
+        return ENGINE_VIEW.invoke(ctx,state,record.renderer,"particles",{name=string.format("%q",name),mode=verb})
+    end
+    if verb=="->" then destination=args[2];verb="get";args={"get"} end
+    if verb=="" then verb="get" end
+    if verb=="parts" then
+        if args[2]=="->" then destination=args[3] end
+        if not destination then return ENGINE_VIEW.fail("parts needs -> | variable") end
+        local names=record.world.imports and record.world.imports[name]
+        if not names then
+            names={}
+            local model=record.world.animations and record.world.animations[name]
+            for _,binding in ipairs(model and model.bindings or {}) do names[#names+1]=binding.name end
+            if #names==0 then names[1]=name end
+        end
+        local written=update_variable_state(ctx,destination,world3d_copy(names))
+        return not is_fatal(written),is_fatal(written) and written.msg or nil
+    end
+    local first=2
+    if verb:match("^[%a_][%w_]*%s*:") then verb,first="set",1 end
+    local fields,why
+    if ({position=true,rotation=true,dimensions=true,material=true})[verb] then
+        fields,why=ENGINE_VIEW.fields(ctx,args,2);verb="set"
+    elseif world3d_allowed[ENGINE_VIEW.aliases[verb] or verb] or verb=="set" or verb=="delete" then
+        fields,why=ENGINE_VIEW.fields(ctx,args,first)
+    else
+        -- Scalar properties keep the command-based assignment style.
+        local key=({cast_shadows="cast_shadow"})[verb] or verb
+        local raw=safe_trim(tostring(args[2] or ""))
+        if #args>3 then return ENGINE_VIEW.fail("A property takes one value") end
+        if #args==3 and not raw:match('^[+*/%-]?=$') then return ENGINE_VIEW.fail("A property takes one value") end
+        local op,operand=raw:match("^([+*/%-]?=)%s*(.*)$")
+        if raw=="++" or raw=="--" then op,operand=raw=="++" and "+=" or "-=","1" end
+        if op then
+            if operand=="" then operand=args[3] end
+            if not operand or operand=="" then return ENGINE_VIEW.fail("Missing assignment value") end
+            raw=operand
+            if op~="=" then
+                local current=target[key=="scale" and "width" or key]
+                if record.kind=="model" then
+                    local first=record.world.objects[name] or record.world.objects[target[1]]
+                    current=first and first[key]
+                    if current==nil then return ENGINE_VIEW.fail("Use an absolute value for this model property") end
+                end
+                if type(current)~="number" then return ENGINE_VIEW.fail("Arithmetic requires a numeric property") end
+                raw="("..current..")"..op:sub(1,1).."("..operand..")"
+            end
+        end
+        if raw=="" then return ENGINE_VIEW.fail("Missing value for "..key) end
+        if key=="name" then
+            if record.kind~="object" then return ENGINE_VIEW.fail("Rename individual objects; model part bindings retain their names") end
+            return ENGINE_VIEW.invoke(ctx,state,record.renderer,"rename",{name=string.format("%q",name),as=raw})
+        end
+        fields,why=ENGINE_VIEW.fields(ctx,{key..":"..raw})
+        verb="set"
+    end
+    if not fields then return ENGINE_VIEW.fail(why) end
+    ENGINE_VIEW.flags(fields)
+    if fields.name then return ENGINE_VIEW.fail("A selected resource already identifies its name") end
+    if verb=="duplicate" then
+        local copied,problem=world3d_name(ctx,fields.as)
+        if not copied then return ENGINE_VIEW.fail(problem) end
+        fields.name=string.format("%q",name)
+        local ok,why=ENGINE_VIEW.invoke(ctx,state,record.renderer,"duplicate",fields)
+        if not ok or not destination then return ok,why end
+        return ENGINE_VIEW.bind(ctx,destination,record.world,record.renderer,"object",copied,record.world.objects[copied])
+    end
+    if destination then
+        if fields.into then return ENGINE_VIEW.fail("Use into or ->, not both") end
+        fields.into=destination
+    end
+    verb=ENGINE_VIEW.aliases[verb] or verb
+    if verb=="delete" then verb="remove" end
+    if verb=="remove" and record.kind=="model" and record.world.imports and record.world.imports[name]==target then
+        local names={};for i,part in ipairs(target) do names[i]=part end
+        for _,part in ipairs(names) do
+            if record.world.objects[part] then
+                local ok,problem=ENGINE_VIEW.invoke(ctx,state,record.renderer,"remove",{name=string.format("%q",part)})
+                if not ok then return ok,problem end
+            end
+        end
+        return true
+    end
+    if verb=="get" and record.kind~="object" then
+        if not fields.into then return ENGINE_VIEW.fail("get needs -> | variable") end
+        local value=world3d_copy(target);value.name=name
+        local written=update_variable_state(ctx,fields.into,value)
+        return not is_fatal(written),is_fatal(written) and written.msg or nil
+    end
+    if fields.scale and verb=="set" then
+        local value,problem=world3d_number(ctx,fields.scale,"scale")
+        if not value or value<=0 then return ENGINE_VIEW.fail(problem or "scale must be positive") end
+        if fields.width or fields.height or fields.depth then return ENGINE_VIEW.fail("Use scale or dimensions") end
+        fields.width,fields.height,fields.depth=tostring(value),tostring(value),tostring(value)
+        fields.scale=nil
+    end
+    if record.kind=="light" then
+        if fields.cast_shadow then fields.shadow=fields.cast_shadow;fields.cast_shadow=nil end
+        if verb=="set" then verb="spotlight"
+        elseif verb=="remove" then
+            record.world.lights[name]=nil
+            record.world.lights_revision=(record.world.lights_revision or 0)+1
+            record.world.version=record.world.version+1
+            return true
+        end
+    elseif record.kind=="camera" and verb=="set" then verb="camera"
+    elseif record.kind=="camera_view" then
+        if verb=="set" then verb="view" elseif verb=="remove" then verb="view";fields.delete="true" end
+    elseif record.kind=="navmesh" and verb=="remove" then verb="navmesh";fields.delete="true"
+    end
+    if verb=="set" and (fields.texture or fields.normal or fields.image or fields.vertices or fields.uvs) then verb="mesh" end
+    if verb=="set" and target.gpu_particles then
+        local rebuild=false
+        for _,key in ipairs(WORLD3D_PARTICLES.fields) do if fields[key] then rebuild=true end end
+        if rebuild then
+            for key in pairs(world3d_allowed.particles) do
+                if not fields[key] and target[key]~=nil then fields[key]=tostring(target[key]) end
+            end
+            for _,key in ipairs(WORLD3D_PARTICLES.fields) do
+                if not fields[key] then fields[key]=tostring(target.gpu_particles[key]) end
+            end
+            verb="particles"
+        end
+    end
+    if record.kind~="camera" then fields.name=string.format("%q",name) end
+    return ENGINE_VIEW.invoke(ctx,state,record.renderer,verb,fields)
+end
+function ENGINE_VIEW.direct(ctx,state,args,renderer,destination)
+    local action=ENGINE_VIEW.aliases[args[1]] or args[1]
+    local fields,why
+    if action=="background" and #args==2 and not args[2]:match('^%s*[%w_]+%s*:') then
+        fields,why=ENGINE_VIEW.fields(ctx,{"color:"..args[2]})
+    else fields,why=ENGINE_VIEW.fields(ctx,args,2) end
+    if not fields then return ENGINE_VIEW.fail(why) end
+    if destination then
+        if fields.into then return ENGINE_VIEW.fail("Use into or ->, not both") end
+        fields.into=destination
+    end
+    if action=="spotlight" and fields.cast_shadow then fields.shadow=fields.cast_shadow;fields.cast_shadow=nil end
+    if action=="spotlight" and not fields.enabled then
+        local world=world3d_worlds[renderer]
+        local name=fields.name and world3d_name(ctx,fields.name)
+        if name and not (world and world.lights and world.lights[name]) or not fields.name and not fields.into then
+            fields.enabled="1"
+        end
+    end
+    ENGINE_VIEW.flags(fields)
+    if (action=="sphere" or action=="cylinder" or action=="plane") and (fields.vertices or fields.triangles) then
+        fields.radius,fields.rings,fields.segments=nil,nil,nil
+        action="mesh"
+    end
+    if action=="sphere" or action=="cylinder" or action=="plane" then
+        local kind=action
+        local segments,error_message=world3d_number(ctx,fields.segments or "24","segments")
+        local rings=fields.rings and world3d_number(ctx,fields.rings,"rings") or 12
+        if not segments or segments<3 or segments%1~=0 or not rings or rings<2 or rings%1~=0 then
+            return ENGINE_VIEW.fail(error_message or "segments must be an integer >=3 and rings an integer >=2")
+        end
+        local vertices,faces,uvs={},{},{}
+        local function vertex(x,y,z,u,v)
+            vertices[#vertices+1]=table.concat({x,y,z},",");uvs[#uvs+1]=u..","..v
+            return #vertices
+        end
+        local function face(a,b,c) faces[#faces+1]=a..","..b..","..c end
+        if kind=="plane" then
+            vertex(-.5,0,-.5,0,0);vertex(.5,0,-.5,1,0);vertex(-.5,0,.5,0,1);vertex(.5,0,.5,1,1)
+            face(1,3,2);face(2,3,4)
+        elseif kind=="sphere" then
+            for j=0,rings do
+                local theta=j*math.pi/rings
+                for i=0,segments do
+                    local angle=i*2*math.pi/segments
+                    vertex(.5*math.sin(theta)*math.cos(angle),.5*math.cos(theta),.5*math.sin(theta)*math.sin(angle),i/segments,j/rings)
+                end
+            end
+            for j=0,rings-1 do for i=0,segments-1 do
+                local a=j*(segments+1)+i+1;local b=a+segments+1
+                if j>0 then face(a,a+1,b) end
+                if j<rings-1 then face(a+1,b+1,b) end
+            end end
+        else
+            for j=0,1 do for i=0,segments do
+                local angle=i*2*math.pi/segments
+                vertex(.5*math.cos(angle),j-.5,.5*math.sin(angle),i/segments,j)
+            end end
+            local bottom=vertex(0,-.5,0,.5,.5);local top=vertex(0,.5,0,.5,.5)
+            for i=1,segments do
+                local upper=i+segments+1
+                face(i,upper,i+1);face(i+1,upper,upper+1)
+                face(bottom,i,i+1);face(top,upper+1,upper)
+            end
+        end
+        if fields.radius then
+            local radius,why=world3d_number(ctx,fields.radius,"radius")
+            if not radius or radius<=0 then return ENGINE_VIEW.fail(why or "radius must be positive") end
+            fields.width,fields.depth=fields.width or tostring(radius*2),fields.depth or tostring(radius*2)
+            if kind=="sphere" then fields.height=fields.height or tostring(radius*2) end
+        end
+        fields.radius,fields.rings,fields.segments=nil,nil,nil
+        fields.vertices,fields.triangles,fields.uvs=string.format("%q",table.concat(vertices,";")),string.format("%q",table.concat(faces,";")),string.format("%q",table.concat(uvs,";"))
+        action="mesh"
+    end
+    return ENGINE_VIEW.invoke(ctx,state,renderer,action,fields)
+end
+engine.__view=function(ctx,state,args,identity,destination)
+    if identity then return ENGINE_VIEW.member(ctx,state,args,identity,destination) end
+    local mode,out,worldvar=args[1],args[2],args[3]
+    if mode=="world" then
+        local action=args[3]
+        local fields,why=ENGINE_VIEW.fields(ctx,args,4)
+        if not fields then return ENGINE_VIEW.fail(why) end
+        if action=="create" then
+            fields.kind="3d"
+            local ok,problem=engine.renderer(ctx,state,ENGINE_VIEW.args("create",fields))
+            if not ok then return ok,problem end
+        elseif action~="current" and action~="use" then return ENGINE_VIEW.fail("Expected create, use, or a view block") end
+        local renderer=ctx.world3d_selected
+        if fields.name then renderer,why=world3d_name(ctx,fields.name) end
+        local world=renderer and world3d_worlds[renderer]
+        if not world then return ENGINE_VIEW.fail(why or "Create a 3D view first") end
+        if action=="use" then ctx.world3d_selected=renderer end
+        return ENGINE_VIEW.bind(ctx,out,world,renderer,"world",renderer,world)
+    end
+    local world,renderer,problem=ENGINE_VIEW.world(ctx,worldvar)
+    if not world then return ENGINE_VIEW.fail(problem or "Create a 3D view first") end
+    if mode=="select" then
+        local selector=args[4]
+        local existing=ENGINE_VIEW.lookup(ctx,selector)
+        if existing then
+            if existing.world~=world then return ENGINE_VIEW.fail("Resource belongs to another view") end
+            local name,target=ENGINE_VIEW.current(existing)
+            if not name then return ENGINE_VIEW.fail("Reference has expired") end
+            return ENGINE_VIEW.bind(ctx,out,world,renderer,existing.kind,name,target)
+        end
+        local name,why=world3d_name(ctx,selector)
+        if not name then return ENGINE_VIEW.fail(why) end
+        if args[6] then
+            local owner=ENGINE_VIEW.lookup(ctx,args[6])
+            local model_name=owner and ENGINE_VIEW.current(owner)
+            if not model_name then return ENGINE_VIEW.fail("Select a model before selecting a part") end
+            local names=world.imports and world.imports[model_name] or {model_name}
+            local exists=false;for _,part in ipairs(names) do if name==part then exists=true end end
+            if not exists then return ENGINE_VIEW.fail("Part does not belong to the selected model") end
+        end
+        local found;found,why=ENGINE_VIEW.resource(world,name,args[5]~="-" and args[5] or nil)
+        if not found then return ENGINE_VIEW.fail(why) end
+        return ENGINE_VIEW.bind(ctx,out,world,renderer,found.kind,name,found.target)
+    elseif mode=="create" then
+        local action=args[4]
+        local fields,why=ENGINE_VIEW.fields(ctx,args,5)
+        if not fields then return ENGINE_VIEW.fail(why) end
+        if out~="-" then
+            local asynchronous=fields.async and resolve_path(ctx,fields.async)
+            if is_fatal(asynchronous) then return ENGINE_VIEW.fail(asynchronous.msg) end
+            if asynchronous==true or asynchronous==1 or action=="instances" and asynchronous==nil then
+                return ENGINE_VIEW.fail("Use an asynchronous mesh without a body or reference; select it after publication")
+            end
+        end
+        local forwarded={action};for i=5,#args do forwarded[#forwarded+1]=args[i] end
+        local ok,why=ENGINE_VIEW.direct(ctx,state,forwarded,renderer)
+        if not ok or out=="-" then return ok,why end
+        if action=="camera" then return ENGINE_VIEW.bind(ctx,out,world,renderer,"camera","camera",world.camera) end
+        local name;name,why=world3d_name(ctx,fields.name)
+        if not name then return ENGINE_VIEW.fail(why) end
+        local kind=({light="light",spotlight="light",camera_view="camera_view",navmesh="navmesh",agent="agent",model="model"})[action] or "object"
+        local found;found,why=ENGINE_VIEW.resource(world,name,kind)
+        if not found then return ENGINE_VIEW.fail(why) end
+        return ENGINE_VIEW.bind(ctx,out,world,renderer,found.kind,name,found.target)
+    elseif mode=="call" then
+        local forwarded={};for i=5,#args do forwarded[#forwarded+1]=args[i] end
+        if out~="-" then
+            local record=ENGINE_VIEW.lookup(ctx,out)
+            if not record then return ENGINE_VIEW.fail("Missing selected resource") end
+            return ENGINE_VIEW.member(ctx,state,forwarded,record,args[4]~="-" and args[4] or nil)
+        end
+        return ENGINE_VIEW.direct(ctx,state,forwarded,renderer,args[4]~="-" and args[4] or nil)
+    end
+    return ENGINE_VIEW.fail("Unknown view operation")
+end
+function ENGINE_VIEW.compile(args)
+    local action=args[1] or ""
+    if action=="create" or action=="use" then
+        local destination="__view_last"
+        local fields={}
+        for i=2,#args do
+            if args[i]=="->" then
+                if i~=#args-1 or not valid_result_destination(args[i+1]) then
+                    return function() return ENGINE_VIEW.fail("Expected -> | variable") end
+                end
+                destination=args[i+1];break
+            end
+            fields[#fields+1]=args[i]
+        end
+        if action=="use" and #fields==1 and not fields[1]:find(":",1,true) then fields[1]="name:"..fields[1] end
+        local internal={"world",destination,action}
+        for _,value in ipairs(fields) do internal[#internal+1]=value end
+        return function(ctx,state) return engine.__view(ctx,state,internal) end
+    end
+    local destination
+    local forwarded={}
+    for i,value in ipairs(args) do
+        if value=="->" then
+            if i~=#args-1 or not valid_result_destination(args[i+1]) then return function() return ENGINE_VIEW.fail("Expected -> | variable") end end
+            destination=args[i+1];break
+        end
+        forwarded[#forwarded+1]=value
+    end
+    return function(ctx,state)
+        local world,renderer=ENGINE_VIEW.world(ctx,"-")
+        if not world then return ENGINE_VIEW.fail("Create a 3D view first") end
+        return ENGINE_VIEW.direct(ctx,state,forwarded,renderer,destination)
+    end
+end
+engine["view"]=function(ctx,state,args) return ENGINE_VIEW.compile(args)(ctx,state) end
 
 local function raymaze_pixel(frame, x, y, r, g, b)
     if x < 0 or y < 0 or x >= frame.w or y >= frame.h then return end
@@ -9606,7 +12154,47 @@ function input_host.scene_preview_pointer(handle,width,height)
     end
     return nil
 end
+local pad_buttons={DPAD_UP=1,DPAD_DOWN=2,DPAD_LEFT=4,DPAD_RIGHT=8,START=16,BACK=32,LS=64,RS=128,
+    LB=256,RB=512,A=4096,B=8192,X=16384,Y=32768}
+local pad_analog={LT={'lt',30},RT={'rt',30},LX_LEFT={'lx',-16000},LX_RIGHT={'lx',16000},
+    LY_DOWN={'ly',-16000},LY_UP={'ly',16000},RX_LEFT={'rx',-16000},RX_RIGHT={'rx',16000},
+    RY_DOWN={'ry',-16000},RY_UP={'ry',16000}}
+function input_host.pad_down(name)
+    if host_os~='Windows' then return false end
+    local number,key=name:match('^PAD([234]?)_(.+)$')
+    if not key then return false end
+    local pad=input_host.pad_backend
+    if pad==nil then
+        ffi.cdef[[
+            typedef struct { uint32_t packet; uint16_t buttons; uint8_t lt,rt; int16_t lx,ly,rx,ry; } im3_xinput_state;
+            uint32_t __stdcall XInputGetState(uint32_t user, im3_xinput_state *state);
+        ]]
+        pad=false
+        for _,library in ipairs({'xinput1_4','xinput9_1_0'}) do
+            local ok,dll=pcall(ffi.load,library)
+            if ok then pad={dll=dll,states={},time={}};break end
+        end
+        input_host.pad_backend=pad
+    end
+    if not pad then return false end
+    local index=(tonumber(number) or 1)-1
+    local now=math.floor(engine_tick_now_ms())
+    local state=pad.states[index]
+    if not state then state=ffi.new('im3_xinput_state[1]');pad.states[index]=state end
+    if pad.time[index]~=now then
+        pad.time[index]=now
+        state[0].packet=0
+        if pad.dll.XInputGetState(index,state)~=0 then ffi.fill(state,ffi.sizeof(state)) end
+    end
+    local button=pad_buttons[key]
+    if button then return bit.band(state[0].buttons,button)~=0 end
+    local control=pad_analog[key]
+    if not control then return false end
+    local value,limit=state[0][control[1]],control[2]
+    return limit<0 and value<limit or limit>0 and value>limit
+end
 function input_host.key_down(code, name)
+    if code==-1 then return input_host.pad_down(name) end
     if interaction_current and interaction_current.input_focused then
         return interaction_current.input_keys[name] == true
     end
@@ -9751,8 +12339,13 @@ end
 input_aliases.KP_ENTER="ENTER"
 input_aliases.NUMPAD_ENTER="ENTER"
 for i=1,12 do input_codes["F"..i]=0x6F+i end
+for _,prefix in ipairs({'PAD_','PAD2_','PAD3_','PAD4_'}) do
+    for name in pairs(pad_buttons) do input_codes[prefix..name]=-1 end
+    for name in pairs(pad_analog) do input_codes[prefix..name]=-1 end
+end
 local function input_name(raw)
     local name=tostring(raw or ""):upper():gsub("[%s%-]", "_")
+    name=name:gsub('^PAD1_','PAD_')
     name=input_aliases[name] or name
     if not input_codes[name] then return nil end
     return name
@@ -10063,6 +12656,12 @@ function INPUT_EVENTS.compile(ctx,args,line,command,cmd)
             code.key=({gain='gained',gained='gained',lose='lost',lost='lost'})[args[2]]
             valid=valid and #args==3 and code.key~=nil
         else code.key=code.kind;valid=valid and #args==2 end
+    elseif cmd=='engine_run' then
+        code.condition=action=='changed' and args[2] or nil
+        if code.condition then
+            local ok,why=validate_expression_safely(ctx,code.condition)
+            if not ok then return nil,why end
+        end
     elseif cmd=='change' then
         code.kind='change';code.target=args[1];code.key=args[1]
         if #args==4 then code.op,code.compare=args[2],args[3] end
@@ -10085,14 +12684,19 @@ function INPUT_EVENTS.compile(ctx,args,line,command,cmd)
     end
     if not valid then return nil,'Event Error: Invalid !'..cmd..' handler; use a valid event selector and { ... } body' end
     local context=ctx.next_context_id or 1;ctx.next_context_id=context+1
+    if cmd=='engine_run' then code.key=tostring(context) end
     ctx.function_contexts=ctx.function_contexts or {}
     ctx.function_contexts[context]=cmd..' '..tostring(code.kind)..' '..tostring(code.key)
-    local queue,labels=compile_block_text(ctx,body:sub(2,-2)..'\n!return |+|',context,args._ui_parent)
-    if queue._function_label_error then return nil,'Event Error: Global labels are not allowed inside event handlers' end
     local header=(command or ''):find(body,1,true)
     local _,newlines=((header and command:sub(1,header-1)) or ''):gsub('\n','')
-    local offset=(line or 1)+newlines-1
-    for i,value in pairs(queue._line_map or {}) do queue._line_map[i]=value+offset end
+    local origin=args._source_location
+    local queue,labels=compile_block_text(ctx,body:sub(2,-2)..'\n!return |+|',context,args._ui_parent,
+        origin and function(body_line) return origin(newlines+body_line) end)
+    if queue._function_label_error then return nil,'Event Error: Global labels are not allowed inside event handlers' end
+    if not origin then
+        local offset=(line or 1)+newlines-1
+        for i,value in pairs(queue._line_map or {}) do queue._line_map[i]=value+offset end
+    end
     code.queue,code.labels,code.context=queue,labels,context
     return code
 end
@@ -10964,7 +13568,7 @@ local function canvas_rect(frame,x,y,width,height,color)
         for px=left,right do frame.words[row+px]=color end
     end
 end
-local function canvas_number(ctx,raw,label)
+local function canvas_number(ctx,raw,label,milliseconds_per_unit)
     local value
     if type(raw)=="number" then
         value=raw
@@ -10977,7 +13581,11 @@ local function canvas_number(ctx,raw,label)
             value=literal
         end
     end
-    if value==nil then value=evaluate_math(ctx,tostring(raw or "")) end
+    if value==nil then
+        local expression=tostring(raw or "")
+        if milliseconds_per_unit then value=evaluate_time_value(ctx,expression,milliseconds_per_unit)
+        else value=evaluate_math(ctx,expression) end
+    end
     if is_fatal(value) then return nil,label..": "..tostring(value.msg) end
     value=tonumber(value)
     if not value or value~=value or value==math.huge or value==-math.huge then
@@ -11051,7 +13659,76 @@ function resolve_canvas_selection(ctx)
     return selections[0]
 end
 
-engine["canvas"] = function(ctx,state,args)
+function check_graphics_command(cmd,args)
+    local action=args[1]
+    local schema
+    if cmd=="canvas" then
+        local prepared,why=canvas_prepare_named_arguments(args)
+        if not prepared then return why end
+        args=prepared
+        action=canvas_action_aliases[args[1]] or args[1]
+        schema=canvas_action_schemas[action]
+        if (action=="fill" and args[1]=="clear" and #args==1) then return end
+        if not schema then
+            if action=="update" or action=="snapshot" or action=="restore" then
+                return #args~=1 and action.." takes no attributes" or nil
+            end
+            return "Unknown canvas action "..tostring(action)
+        end
+    else
+        if action~="create" and action~="ensure" then return "Expected renderer create" end
+        schema="renderer_ensure"
+    end
+    local normalized,why=normalize_graphics_arguments(args,schema,true)
+    if not normalized then return why end
+    local definition=graphics_schemas[schema]
+    if type(definition.required)=="number" and #normalized<=definition.required then
+        return "Missing argument "..definition.fields[#normalized]
+    end
+end
+
+function check_program_calls(program)
+    for _,call in ipairs(program.check_calls or {}) do
+        local cmd,args=call.cmd,call.args
+        local problem
+        if cmd=="jump" or cmd=="call" then
+            local target=safe_trim(args[1] or "")
+            local global=target:match("^<%s*(.-)%s*>$")
+            if target=="" then problem="Missing target label"
+            elseif global and not program.global_registry[global] or
+                   not global and target:match("^[%w_]+$") and
+                       not call.labels[target] and not program.global_registry[target] then
+                problem="Undefined label '"..target.."'"
+            end
+        elseif cmd=="wait" then
+            local raw=safe_trim(args[1] or "")
+            if raw=="" then problem="Missing duration or frame"
+            elseif raw:match("^[+-]?[%d.]+%s*%a+$") and not explicit_time_value(raw,1) then
+                problem="Unknown duration unit in '"..raw.."'. Use ms, s, mi, or hr"
+            end
+        elseif program.functions[cmd] then
+            local ok,why=prepare_function_call(program,cmd,args,true)
+            if not ok then problem=why end
+        end
+        if problem then
+            assert(false,call.location.file..":"..call.location.line..": !"..cmd..": "..problem)
+        end
+    end
+    program.check_calls=nil
+end
+
+local function assign_canvas_reference(ctx,destination,canvas)
+    if not destination then return true end
+    local ref={name=canvas.name}
+    local result=update_variable_state(ctx,destination,ref)
+    if is_fatal(result) then return false,"Canvas Error: "..result.msg end
+    ctx.canvas_references=ctx.canvas_references or setmetatable({},{__mode="k"})
+    canvas.identity=canvas.identity or {name=canvas.name}
+    ctx.canvas_references[ref]=canvas.identity
+    return true
+end
+
+engine["canvas"] = function(ctx,state,args,identity)
     -- Compiled commands retain their raw argument table. Reuse its normalized
     -- syntax, while evaluating coordinates/text/colors normally on every draw.
     -- Weak keys release plans when their program is discarded; compare fields
@@ -11094,6 +13771,13 @@ engine["canvas"] = function(ctx,state,args)
             CANVAS_ARGUMENT_PLAN_CACHE[original]={raw=raw,args=args,action=action}
         end
     end
+    local destination=original._result_target
+    if destination and action~="create" and action~="use" then
+        return false,"Canvas Error: Only create and use return canvas references"
+    end
+    if identity and (action=="create" or action=="use") then
+        return false,"Canvas Error: Call !canvas for create and use"
+    end
     local context_key=ctx.context_id or 0
     local function active_pixel_item(name)
         if state and state._ui_name==name and state._ui_item then return state._ui_item end
@@ -11126,6 +13810,8 @@ engine["canvas"] = function(ctx,state,args)
             if not selected or raymaze_frames[name]~=selected.frame then
                 return false,"Canvas Error: Create canvas '"..name.."' before using it"
             end
+            local ok,err=assign_canvas_reference(ctx,destination,selected)
+            if not ok then return false,err end
             ctx.canvas_state=selected
             ctx.canvas_selected=ctx.canvas_selected or {}
             ctx.canvas_selected[context_key]=selected
@@ -11147,6 +13833,8 @@ engine["canvas"] = function(ctx,state,args)
         ctx.canvas_states=ctx.canvas_states or {}
         local previous=ctx.canvas_states[name]
         local selected={name=name,frame=frame}
+        local ok,err=assign_canvas_reference(ctx,destination,selected)
+        if not ok then return false,err end
         ctx.canvas_states[name]=selected
         ctx.canvas_state=selected
         ctx.canvas_selected=ctx.canvas_selected or {}
@@ -11158,10 +13846,22 @@ engine["canvas"] = function(ctx,state,args)
         obslua.obs_sceneitem_set_visible(item,true)
         return true
     end
-    local canvas=resolve_canvas_selection(ctx)
-    if not canvas then return false,"Canvas Error: Run !canvas | create first" end
+    local canvas
+    if identity then
+        canvas=ctx.canvas_states and ctx.canvas_states[identity.name]
+        if not canvas or canvas.identity~=identity or raymaze_frames[identity.name]~=canvas.frame then
+            return false,"Canvas Error: Reference to '"..identity.name.."' has expired; acquire a new reference"
+        end
+    else
+        canvas=resolve_canvas_selection(ctx)
+        if not canvas then return false,"Canvas Error: Run !canvas | create first" end
+    end
     local frame=canvas.frame
-    if action=="snapshot" then
+    if action=="fill" and #original==1 and original[1]=="clear" then
+        ffi.fill(frame.words,frame.w*frame.h*4)
+        frame.dirty=true
+        return true
+    elseif action=="snapshot" then
         if not frame.snapshot_words then
             frame.snapshot_words=ffi.new("uint32_t[?]",frame.w*frame.h)
         end
@@ -11402,7 +14102,9 @@ local function packed_fields(args, action, names)
                 local key, value = part:match("^%s*([%a_][%w_]*)%s*:%s*(.-)%s*$")
                 if not key then return nil, "Named and positional fields cannot be mixed" end
                 key = key:lower()
-                if not allowed[key] then return nil, "Unknown attribute '" .. key .. "'" end
+                if not allowed[key] then
+                    return nil, "Unknown attribute '" .. key .. "'. Allowed attributes: " .. allowed_attribute_names(allowed)
+                end
                 if values[key] ~= nil then return nil, "Duplicate attribute '" .. key .. "'" end
                 if value == "" then return nil, "Attribute '" .. key .. "' needs a value" end
                 values[key] = value
@@ -11498,9 +14200,20 @@ local function packed_palette(raw,ctx)
     return palette
 end
 
-engine["sprite"] = function(ctx, state, args)
+engine["sprite"] = function(ctx, state, args, identity, destination)
     local action = tostring(args[1] or "")
-    if action == "create" then
+    if identity and (action~="draw" or destination) then
+        return false, "Sprite Error: Use draw with a sprite reference"
+    end
+    if action=="ref" then
+        local fields,err=packed_fields(args,action,{"name"})
+        if not fields then return false,"Sprite Error: "..err end
+        if not args._result_target then return false,"Sprite Error: ref needs -> | variable" end
+        local name=packed_literal(fields.name,ctx)
+        local target=ctx.sprite_states and ctx.sprite_states[name]
+        if not target then return false,"Sprite Error: Undefined sprite '"..name.."'" end
+        return assign_command_reference(ctx,args._result_target,"sprite",name,target)
+    elseif action == "create" then
         local fields, err = packed_fields(args, action,
             {"name", "width", "height", "palette", "pixels"})
         if not fields then return false, "Sprite Error: " .. err end
@@ -11524,9 +14237,13 @@ engine["sprite"] = function(ctx, state, args)
                 return false, "Sprite Error: pixel " .. i .. " exceeds palette size"
             end
         end
-        ctx.sprite_states = ctx.sprite_states or {}
-        ctx.sprite_states[name] = {w = width, h = height,
-                                   palette = palette, pixels = pixels}
+        local sprite={w=width,h=height,palette=palette,pixels=pixels}
+        if args._result_target then
+            local ok,why=assign_command_reference(ctx,args._result_target,"sprite",name,sprite)
+            if not ok then return false,why end
+        end
+        ctx.sprite_states=ctx.sprite_states or {}
+        ctx.sprite_states[name]=sprite
         if ctx.ui_state and ctx.ui_state.order then
             for _,widget in ipairs(ctx.ui_state.order) do
                 if widget.kind=='image' and widget.sprite==name then widget.surface.dirty=true end
@@ -11534,10 +14251,14 @@ engine["sprite"] = function(ctx, state, args)
         end
         return true
     elseif action == "draw" then
-        local fields, err = packed_fields(args, action, {"name", "x", "y"})
+        local fields, err = packed_fields(args, action,
+            identity and {"x", "y"} or {"name", "x", "y"})
         if not fields then return false, "Sprite Error: " .. err end
-        local name = packed_literal(fields.name,ctx)
+        local name = identity and identity.name or packed_literal(fields.name,ctx)
         local sprite = ctx.sprite_states and ctx.sprite_states[name]
+        if identity and (not sprite or sprite~=identity.target) then
+            return false,"Sprite Error: Reference to '"..name.."' has expired"
+        end
         if not sprite then return false, "Sprite Error: Undefined sprite '" .. name .. "'" end
         local selected = resolve_canvas_selection(ctx)
         if not selected then return false, "Sprite Error: Run !canvas | create first" end
@@ -11554,12 +14275,23 @@ end
 
 -- A timed sequence of existing sprites, or packed frames sharing one palette.
 -- Time is supplied by the script so replay, pause, and seek are deterministic.
-engine["animation"] = function(ctx, state, args)
-    if args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('animation',args) then
+engine["animation"] = function(ctx, state, args, identity, destination)
+    if not identity and (args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('animation',args)) then
         return INPUT_EVENTS.register(ctx,args,'animation')
     end
     local action = tostring(args[1] or "")
-    if action == "create" then
+    if identity and (action~="draw" or destination) then
+        return false, "Animation Error: Use draw with a animation reference"
+    end
+    if action=="ref" then
+        local fields,err=packed_fields(args,action,{"name"})
+        if not fields then return false,"Animation Error: "..err end
+        if not args._result_target then return false,"Animation Error: ref needs -> | variable" end
+        local name=packed_literal(fields.name,ctx)
+        local target=ctx.animation_states and ctx.animation_states[name]
+        if not target then return false,"Animation Error: Undefined animation '"..name.."'" end
+        return assign_command_reference(ctx,args._result_target,"animation",name,target)
+    elseif action == "create" then
         local fields, err = packed_fields(args, action,
             {"name", "frames", "width", "height", "count", "palette", "pixels", "duration", "loop"})
         if not fields then return false, "Animation Error: " .. err end
@@ -11567,7 +14299,7 @@ engine["animation"] = function(ctx, state, args)
         if not name:match("^[%w_%-]+$") or #name > 80 then
             return false, "Animation Error: name must contain only letters, numbers, _ or -"
         end
-        local duration, duration_error = canvas_number(ctx, fields.duration, "duration")
+        local duration, duration_error = canvas_number(ctx, fields.duration, "duration",1000)
         if not duration or duration <= 0 or duration > 3600 then
             return false, "Animation Error: " .. tostring(duration_error or
                 "duration must be greater than 0 and at most 3600 seconds")
@@ -11625,18 +14357,26 @@ engine["animation"] = function(ctx, state, args)
             animation.kind, animation.count = "packed", count
             animation.sprite = {w = width, h = height, palette = palette, pixels = pixels}
         end
+        if args._result_target then
+            local ok,why=assign_command_reference(ctx,args._result_target,"animation",name,animation)
+            if not ok then return false,why end
+        end
         ctx.animation_states = ctx.animation_states or {}
         ctx.animation_states[name] = animation
         return true
     elseif action == "draw" then
-        local fields, err = packed_fields(args, action, {"name", "time", "x", "y"})
+        local fields, err = packed_fields(args, action,
+            identity and {"time", "x", "y"} or {"name", "time", "x", "y"})
         if not fields then return false, "Animation Error: " .. err end
-        local name = packed_literal(fields.name,ctx)
+        local name = identity and identity.name or packed_literal(fields.name,ctx)
         local animation = ctx.animation_states and ctx.animation_states[name]
+        if identity and (not animation or animation~=identity.target) then
+            return false,"Animation Error: Reference to '"..name.."' has expired"
+        end
         if not animation then return false, "Animation Error: Undefined animation '" .. name .. "'" end
         local selected = resolve_canvas_selection(ctx)
         if not selected then return false, "Animation Error: Run !canvas | create first" end
-        local time, time_error = canvas_number(ctx, fields.time, "time")
+        local time, time_error = canvas_number(ctx, fields.time, "time",1000)
         local x, x_error = canvas_number(ctx, fields.x, "x")
         local y, y_error = canvas_number(ctx, fields.y, "y")
         if not time or not x or not y then
@@ -11698,6 +14438,226 @@ ENGINE_UI={keys={'MOUSE_LEFT','TAB','ENTER','SPACE','LEFT','RIGHT','UP','DOWN','
     words={name=true,parent=true,bind=true,font=true,style=true,tabs=true,sprite=true},
     aliases={color='text_color',background_color='background',hover='hover_color',pressed='pressed_color',
         border_radius='radius',font_family='font',font_scale='scale',anchor='placement_anchor'}}
+-- Full-color resources share the canvas's straight RGBA byte order. Sampling
+-- interpolates premultiplied channels to avoid transparent-edge color halos.
+ENGINE_UI.images={limit=128*1024*1024,max_pixels=16*1024*1024,max_side=8192}
+function ENGINE_UI.images.decode(path)
+    local backend=ENGINE_UI.images
+    local file,why=io.open(path,'rb');if not file then return nil,tostring(why) end
+    local size=file:seek('end');file:seek('set');local header=file:read(8);file:close()
+    if not size or size>64*1024*1024 then return nil,'Image file exceeds 64 MiB' end
+    if not header or not (header=='\137PNG\13\10\26\10' or header:sub(1,2)=='\255\216') then return nil,'Expected a PNG or JPEG image' end
+    if ffi.os~='Windows' then return nil,'Standard UI images currently require the Windows image decoder' end
+    if not backend.library then
+        ffi.cdef[[
+        int MultiByteToWideChar(unsigned int,unsigned long,const char*,int,uint16_t*,int);
+        typedef struct { uint32_t version; void *callback; int background; int codecs; } im3_ui_gdi_start;
+        typedef struct { int x,y,width,height; } im3_ui_gdi_rect;
+        typedef struct { uint32_t width,height; int stride; int format; void *scan; uintptr_t reserved; } im3_ui_gdi_data;
+        int GdiplusStartup(uintptr_t*,const im3_ui_gdi_start*,void*);
+        void GdiplusShutdown(uintptr_t);
+        int GdipCreateBitmapFromFile(const uint16_t*,void**);
+        int GdipGetImageWidth(void*,uint32_t*); int GdipGetImageHeight(void*,uint32_t*);
+        int GdipBitmapLockBits(void*,const im3_ui_gdi_rect*,uint32_t,int,im3_ui_gdi_data*);
+        int GdipBitmapUnlockBits(void*,im3_ui_gdi_data*); int GdipDisposeImage(void*);
+        ]]
+        local ok,library=pcall(ffi.load,'gdiplus')
+        if not ok then return nil,'Windows image decoder unavailable' end
+        backend.library=library
+    end
+    local lib=backend.library;local token=ffi.new('uintptr_t[1]')
+    local config=ffi.new('im3_ui_gdi_start');config.version=1
+    if lib.GdiplusStartup(token,config,nil)~=0 then return nil,'Cannot start image decoder' end
+    local image=ffi.new('void*[1]');local locked=false
+    local data=ffi.new('im3_ui_gdi_data')
+    local ok,result=pcall(function()
+        local length=ffi.C.MultiByteToWideChar(65001,8,path,#path,nil,0)
+        if length<=0 then error('Invalid UTF-8 image path') end
+        local wide=ffi.new('uint16_t[?]',length+1)
+        ffi.C.MultiByteToWideChar(65001,8,path,#path,wide,length)
+        if lib.GdipCreateBitmapFromFile(wide,image)~=0 then error('Cannot decode PNG/JPEG image: '..path) end
+        local width,height=ffi.new('uint32_t[1]'),ffi.new('uint32_t[1]')
+        if lib.GdipGetImageWidth(image[0],width)~=0 or lib.GdipGetImageHeight(image[0],height)~=0 then error('Invalid image dimensions') end
+        local w,h=tonumber(width[0]),tonumber(height[0])
+        if w<1 or h<1 or w>backend.max_side or h>backend.max_side or w*h>backend.max_pixels then
+            error('Image exceeds 8192 pixels per side or 16 megapixels')
+        end
+        local rect=ffi.new('im3_ui_gdi_rect',{0,0,w,h})
+        -- PixelFormat32bppARGB is straight BGRA in little-endian memory.
+        if lib.GdipBitmapLockBits(image[0],rect,1,0x26200A,data)~=0 then error('Cannot read decoded image pixels') end
+        locked=true
+        local pixels=ffi.new('uint8_t[?]',w*h*4)
+        local bytes=ffi.cast('uint8_t*',data.scan)
+        for y=0,h-1 do
+            local row=bytes+y*data.stride
+            for x=0,w-1 do
+                local at=(y*w+x)*4;local src=x*4
+                pixels[at],pixels[at+1],pixels[at+2],pixels[at+3]=row[src+2],row[src+1],row[src],row[src+3]
+            end
+        end
+        return {w=w,h=h,pixels=pixels,bytes=w*h*4,path=path}
+    end)
+    if locked then lib.GdipBitmapUnlockBits(image[0],data) end
+    if image[0]~=nil then lib.GdipDisposeImage(image[0]) end
+    lib.GdiplusShutdown(token[0])
+    if not ok then return nil,tostring(result) end
+    return result
+end
+function ENGINE_UI.images.load(ctx,path)
+    local backend=ENGINE_UI.images
+    local resolved,why=world3d_file_path(ctx,string.format('%q',path))
+    if not resolved then return nil,why end
+    resolved=resolved:gsub('\\','/')
+    local drive=resolved:match('^(%a:)/')
+    local prefix=drive and drive..'/' or resolved:sub(1,2)=='//' and '//' or '/'
+    local segments={}
+    for segment in resolved:sub(drive and 4 or prefix=='//' and 3 or 2):gmatch('[^/]+') do
+        if segment=='..' then if #segments>0 then table.remove(segments) end
+        elseif segment~='.' then segments[#segments+1]=segment end
+    end
+    resolved=prefix..table.concat(segments,'/')
+    if ffi.os=='Windows' then resolved=resolved:lower() end
+    local cache=ctx.ui_images or {bytes=0,entries={}};ctx.ui_images=cache
+    if cache.entries[resolved] then return cache.entries[resolved] end
+    -- Use ordinary file access as well as the native decoder, participating in
+    -- standalone runtime dependency logging and rejecting oversized files early.
+    local file,err=io.open(resolved,'rb');if not file then return nil,tostring(err) end
+    local size=file:seek('end');file:seek('set');local header=file:read(8);file:close()
+    if not size or size>64*1024*1024 then return nil,'Image file exceeds 64 MiB' end
+    if not header or not (header=='\137PNG\13\10\26\10' or header:sub(1,2)=='\255\216') then return nil,'Expected a PNG or JPEG image' end
+    local resource,error=backend.decode(resolved)
+    if not resource then return nil,error end
+    if cache.bytes+resource.bytes>backend.limit then return nil,'UI image resources exceed the 128 MiB program limit' end
+    cache.serial=(cache.serial or 0)+1;resource.serial=cache.serial
+    cache.entries[resolved]=resource;cache.bytes=cache.bytes+resource.bytes
+    return resource
+end
+function ENGINE_UI.images.prune(ctx)
+    local cache=ctx.ui_images;if not cache then return end
+    local used={}
+    for _,widget in ipairs(ctx.ui_state and ctx.ui_state.order or {}) do
+        if widget.image_resource then used[widget.image_resource.path]=true end
+    end
+    for path,image in pairs(cache.entries) do
+        if not used[path] then cache.entries[path]=nil;cache.bytes=cache.bytes-image.bytes end
+    end
+    for key,raster in pairs(cache.rasters or {}) do
+        if not used[raster.path] then cache.rasters[key]=nil;cache.raster_bytes=cache.raster_bytes-raster.bytes end
+    end
+end
+function ENGINE_UI.images.prepare(ctx,w)
+    if not w.file or w.file=='' then
+        w.image_resource=nil
+        if not (ctx.sprite_states and ctx.sprite_states[w.sprite]) then return 'Choose an image file or define the image sprite first' end
+        return
+    end
+    local resource,why=ENGINE_UI.images.load(ctx,w.file)
+    if not resource then return why end
+    if (w.slice_left or 0)+(w.slice_right or 0)>resource.w or (w.slice_top or 0)+(w.slice_bottom or 0)>resource.h then return 'Slice borders exceed the source image' end
+    w.image_resource=resource
+end
+function ENGINE_UI.images.draw(ctx,frame,w)
+    local image=w.image_resource;if not image then return end
+    local width,height=w.aw,w.ah;local x,y=w.ax,w.ay
+    -- Layout publishes absolute x/y as ax/ay. All clipping is inherited from
+    -- the same layout used by hit-testing, including nested scroll frames.
+    local mode=w.display or 'fit'
+    local scale=mode=='fill' and math.max(width/image.w,height/image.h) or math.min(width/image.w,height/image.h)
+    local dw,dh=width,height
+    if mode=='fit' or mode=='fill' then dw,dh=image.w*scale,image.h*scale
+    elseif mode=='original' then dw,dh=image.w,image.h end
+    local ox,oy=x+(width-dw)/2,y+(height-dh)/2
+    local clip=w.clip
+    local left,top=math.max(0,math.ceil(x),math.ceil(clip[1]),math.ceil(ox)),math.max(0,math.ceil(y),math.ceil(clip[2]),math.ceil(oy))
+    local right,bottom=math.min(frame.w,math.ceil(x+width),math.ceil(clip[3]),math.ceil(ox+dw)),math.min(frame.h,math.ceil(y+height),math.ceil(clip[4]),math.ceil(oy+dh))
+    local bx,by=math.ceil(ox),math.ceil(oy)
+    local rw,rh=math.ceil(ox+dw)-bx,math.ceil(oy+dh)-by
+    if not w._rasterizing and rw>0 and rh>0 and rw*rh<=4194304 then
+        local cache=ctx.ui_images
+        cache.rasters=cache.rasters or {};cache.raster_bytes=cache.raster_bytes or 0;cache.raster_clock=(cache.raster_clock or 0)+1
+        local key=table.concat({image.serial or tostring(image),dw,dh,bx-ox,by-oy,w.filter or 'bilinear',w.tint or '#FFFFFF',w.opacity or 1,
+            w.active and 1 or 0,w.slice_left or 0,w.slice_right or 0,w.slice_top or 0,w.slice_bottom or 0},'|')
+        local raster=cache.rasters[key]
+        if not raster then
+            local bytes=rw*rh*4;local count=0;for _ in pairs(cache.rasters) do count=count+1 end
+            while cache.raster_bytes+bytes>32*1024*1024 or count>=8 do
+                local oldest,age
+                for candidate,entry in pairs(cache.rasters) do if not age or entry.age<age then oldest,age=candidate,entry.age end end
+                if not oldest then break end
+                cache.raster_bytes=cache.raster_bytes-cache.rasters[oldest].bytes;cache.rasters[oldest]=nil;count=count-1
+            end
+            raster={words=ffi.new('uint32_t[?]',rw*rh),w=rw,h=rh,path=image.path,bytes=bytes}
+            local copy={};for key,value in pairs(w) do copy[key]=value end
+            copy._rasterizing=true;copy.display='stretch';copy.ax,copy.ay=ox-bx,oy-by;copy.aw,copy.ah=dw,dh;copy.clip={0,0,rw,rh}
+            ENGINE_UI.images.draw(ctx,raster,copy)
+            cache.rasters[key]=raster;cache.raster_bytes=cache.raster_bytes+bytes
+        end
+        raster.age=cache.raster_clock
+        local source=ffi.cast('uint8_t*',raster.words);local dest=ffi.cast('uint8_t*',frame.words)
+        for py=top,bottom-1 do
+            for px=left,right-1 do
+                local si=((py-by)*rw+px-bx)*4;local alpha=source[si+3]
+                local di=(py*frame.w+px)*4
+                if alpha==255 then frame.words[py*frame.w+px]=raster.words[(py-by)*rw+px-bx]
+                elseif alpha>0 then
+                    local a=alpha/255;local da=dest[di+3]/255;local out=a+da*(1-a);local weight=da*(1-a)
+                    dest[di]=math.floor((source[si]*a+dest[di]*weight)/out+.5)
+                    dest[di+1]=math.floor((source[si+1]*a+dest[di+1]*weight)/out+.5)
+                    dest[di+2]=math.floor((source[si+2]*a+dest[di+2]*weight)/out+.5)
+                    dest[di+3]=math.floor(out*255+.5)
+                end
+            end
+        end
+        return
+    end
+    local tint=w.tint or '#FFFFFF'
+    local tr,tg,tb=tonumber(tint:sub(2,3),16)/255,tonumber(tint:sub(4,5),16)/255,tonumber(tint:sub(6,7),16)/255
+    local opacity=(w.opacity or 1)*(w.active and 1 or .45)
+    local pixels=image.pixels;local dest=ffi.cast('uint8_t*',frame.words)
+    local bilinear=w.filter~='nearest'
+    local function sample(px,py)
+        px,py=math.max(0,math.min(image.w-1,px)),math.max(0,math.min(image.h-1,py))
+        local at=(py*image.w+px)*4;local alpha=pixels[at+3]/255
+        return pixels[at]*alpha,pixels[at+1]*alpha,pixels[at+2]*alpha,alpha
+    end
+    local function axis(pos,total,source,a,b)
+        a,b=a or 0,b or 0
+        if a+b==0 then return pos*source/total-.5 end
+        local ratio=math.min(1,total/(a+b));local da,db=a*ratio,b*ratio
+        if pos<da then return pos/math.max(da,1e-9)*a-.5 end
+        if pos>=total-db then return source-b+(pos-total+db)/math.max(db,1e-9)*b-.5 end
+        return a+(pos-da)/math.max(total-da-db,1e-9)*(source-a-b)-.5
+    end
+    for py=top,bottom-1 do
+        local sy=axis(py+.5-oy,dh,image.h,w.slice_top,w.slice_bottom)
+        for px=left,right-1 do
+            local sx=axis(px+.5-ox,dw,image.w,w.slice_left,w.slice_right)
+            local r,g,b,a
+            if bilinear then
+                local ix,iy=math.floor(sx),math.floor(sy);local fx,fy=sx-ix,sy-iy
+                local r1,g1,b1,a1=sample(ix,iy);local r2,g2,b2,a2=sample(ix+1,iy)
+                local r3,g3,b3,a3=sample(ix,iy+1);local r4,g4,b4,a4=sample(ix+1,iy+1)
+                local p,q,s,t=(1-fx)*(1-fy),fx*(1-fy),(1-fx)*fy,fx*fy
+                r,g,b,a=r1*p+r2*q+r3*s+r4*t,g1*p+g2*q+g3*s+g4*t,b1*p+b2*q+b3*s+b4*t,a1*p+a2*q+a3*s+a4*t
+            else r,g,b,a=sample(math.floor(sx+.5),math.floor(sy+.5)) end
+            a=a*opacity
+            if a>0 then
+                local at=(py*frame.w+px)*4;local da=dest[at+3]/255;local out=a+da*(1-a)
+                local weight=da*(1-a)
+                dest[at]=math.floor((r*tr*opacity+dest[at]*weight)/out+.5)
+                dest[at+1]=math.floor((g*tg*opacity+dest[at+1]*weight)/out+.5)
+                dest[at+2]=math.floor((b*tb*opacity+dest[at+2]*weight)/out+.5)
+                dest[at+3]=math.floor(out*255+.5)
+            end
+        end
+    end
+end
+
+ENGINE_UI.words.file=true
+ENGINE_UI.placement.display={fit=true,fill=true,stretch=true,original=true}
+ENGINE_UI.placement.filter={nearest=true,bilinear=true}
+ENGINE_UI.colors.tint=true
+for _,key in ipairs({'opacity','slice_left','slice_right','slice_top','slice_bottom'}) do ENGINE_UI.numbers[key]=true end
 function ENGINE_UI.is_pick_key(key)
     return key and not key:match('^MOUSE_') and key~='ESCAPE' and key~='SHIFT' and key~='CTRL' and key~='ALT' and key~='META'
 end
@@ -11735,9 +14695,11 @@ function ENGINE_UI.attributes(ctx,args,first,allowed)
                 if type(size)~='number' or size~=size or size<1 or size>112 then return nil,'font_size must be from 1 to 112 pixels' end
                 key,raw='scale',tostring(math.max(1,math.floor(size/7+.5)))
             end
-            if not key or not allowed[key] or result[key]~=nil or raw=='' then
-                return nil,'Unknown, duplicate, or empty attribute: '..tostring(key or part)
+            if not key or raw=='' then return nil,'Expected attribute:value, got '..part end
+            if not allowed[key] then
+                return nil,'Unknown attribute '..key..'. Allowed attributes: '..allowed_attribute_names(allowed)
             end
+            if result[key]~=nil then return nil,'Duplicate attribute '..key end
             local value
             if key=='items' or key=='depths' then
                 local value=(raw:sub(1,1)=='[' or raw:sub(1,1)=='{') and parse_table_literal(ctx,raw) or resolve_path(ctx,raw)
@@ -11754,7 +14716,8 @@ function ENGINE_UI.attributes(ctx,args,first,allowed)
                 result[key]=copy
             elseif ENGINE_UI.numbers[key] then
                 local percent=allowed.placement_anchor and ENGINE_UI.relative[key] and raw:match('^([+-]?[%d.]+)%%$')
-                value=percent and tonumber(percent) or evaluate_math(ctx,raw)
+                if key=='duration' then value=evaluate_time_value(ctx,raw,1000)
+                else value=percent and tonumber(percent) or evaluate_math(ctx,raw) end
                 if type(value)~='number' or value~=value or math.abs(value)==math.huge then return nil,key..' must be a finite number' end
                 if percent then value={fraction=value/100} end
             elseif ENGINE_UI.placement[key] then
@@ -11821,12 +14784,20 @@ function ENGINE_UI.allowed(kind)
     if ENGINE_UI.choices[kind] and kind~='tabs' then fields.row_height=true end
     if kind=='tree' then fields.depths=true end
     if kind=='dropdown' then fields.max_rows=true end
-    if kind=='image' then fields.sprite=true end
+    if kind=='image' then
+        for _,key in ipairs({'sprite','file','display','filter','tint','opacity','slice_left','slice_right','slice_top','slice_bottom'}) do fields[key]=true end
+    end
     if kind=='keybind' then fields.value=true;fields.bind=true end
     if kind=='toast' then fields.duration=true end
     return fields
 end
 function ENGINE_UI.validate(w)
+    if w.kind=='image' then
+        if w.opacity and (w.opacity<0 or w.opacity>1) then return 'opacity must be from 0 to 1' end
+        for _,key in ipairs({'slice_left','slice_right','slice_top','slice_bottom'}) do
+            if w[key] and (w[key]<0 or w[key]%1~=0) then return 'Slice borders must be nonnegative integers' end
+        end
+    end
     local function positive(size) return (type(size)=='table' and size.fraction or size)>0 end
     if not positive(w.width) or not positive(w.height) then return 'width and height must be positive' end
     for _,axis in ipairs({'width','height','view_width'}) do
@@ -12321,6 +15292,7 @@ function ENGINE_UI.pointer_targets(ctx,sample)
         if parent and obslua.obs_source_get_uuid(obslua.obs_scene_get_source(parent))==surface.scene_uuid and
            obslua.obs_sceneitem_visible(item) and obslua.obs_source_showing(surface.scene_source) then
             local frame=surface.canvas.frame
+            frame.ui_straight_alpha=true
             local px,py,inside,width,height=ENGINE_UI.item_point(state,item,nil,sample.x,sample.y,
                 frame.output_width,frame.output_height)
             if px then targets[#targets+1]={surface=surface,path=surface.name,
@@ -12801,7 +15773,9 @@ function ENGINE_UI.render(ctx)
                         local inset=math.min(w.padding,w.ah/3,w.aw/3)
                         rect(w,x+inset,y+inset,(w.aw-2*inset)*ratio,w.ah-2*inset,color('accent'))
                     elseif w.kind=='image' then
-                        local sprite=ctx.sprite_states and ctx.sprite_states[w.sprite]
+                        if w.image_resource then ENGINE_UI.images.draw(ctx,frame,w) end
+                        local sprite=not w.image_resource and ctx.sprite_states and ctx.sprite_states[w.sprite]
+                        
                         if sprite then
                             local scale=math.min(w.aw/sprite.w,w.ah/sprite.h)
                             local sx,sy=x+(w.aw-sprite.w*scale)/2,y+(w.ah-sprite.h*scale)/2
@@ -12921,11 +15895,12 @@ function ENGINE_UI.remove(ctx,name)
     if ENGINE_UI.scrollable[w.kind] then state.wheel_widgets=state.wheel_widgets-1 end
     INPUT_EVENTS.off(ctx,'ui',name)
     for i=#state.order,1,-1 do if state.order[i]==w then table.remove(state.order,i);break end end
-    state.widgets[name]=nil;w.surface.dirty=true;state.layout_dirty=true
+    state.widgets[name]=nil;w.image_resource=nil;ENGINE_UI.images.prune(ctx);w.surface.dirty=true;state.layout_dirty=true
 end
 function ENGINE_UI.clear(ctx)
     local state=ctx.ui_state;if not state then return end
-    ctx.ui_state=nil
+    for _,widget in ipairs(state.order) do widget.image_resource=nil end
+    ctx.ui_state=nil;ctx.ui_images=nil
     for _,surface in ipairs(state.surfaces) do
         if raymaze_frames[surface.name]==surface.canvas.frame then raymaze_frames[surface.name]=nil end
         if ctx.canvas_states and ctx.canvas_states[surface.name]==surface.canvas then ctx.canvas_states[surface.name]=nil end
@@ -12964,6 +15939,11 @@ function ENGINE_UI.reference(ui,value)
     local widget=reference and ui.widgets[reference.name]
     if widget and widget.identity==reference then return widget end
 end
+function ENGINE_UI.lookup_hint(name)
+    local literal=name:match("^[A-Za-z_][%w_]*$") and name or string.format("%q",name)
+    local alias=name:match("^[A-Za-z_][%w_]*$") and name.."_ref" or "widget_ref"
+    return "Widget is outside this scope. Use !ui | get | "..literal.." | -> | "..alias.." |+|"
+end
 function ENGINE_UI.target(ctx,selector,parent,lookup)
     local ui=ctx.ui_state
     if not ui then return nil,'Create a UI first with !ui | create' end
@@ -12979,7 +15959,7 @@ function ENGINE_UI.target(ctx,selector,parent,lookup)
     if not widget and (type(value)=='string' or type(value)=='number') then widget=ui.widgets[tostring(value)] end
     if widget then
         if lookup or ENGINE_UI.visible(ctx,widget,parent) then return widget end
-        return nil,"Control '"..widget.name.."' is outside this scope; use !ui | get first"
+        return nil,ENGINE_UI.lookup_hint(widget.name)
     end
     return nil,"No accessible control named '"..literal.."'"
 end
@@ -13002,13 +15982,14 @@ function ENGINE_UI.compile_member(name,args)
         forwarded={'get',name}
         for _,value in ipairs(args) do forwarded[#forwarded+1]=value end
     elseif action=='on' or ENGINE_UI.events[action] or
-           ({set=true,get=true,value=true,hide=true,show=true,remove=true,delete=true,clear=true,focus=true,blur=true,paste=true,copy=true,off=true})[action] then
+           ({set=true,get=true,value=true,hide=true,show=true,remove=true,delete=true,clear=true,focus=true,blur=true,paste=true,copy=true,off=true,reload=true})[action] then
         forwarded={action,name}
         for i=2,#args do forwarded[#forwarded+1]=args[i] end
     else
         return function() return false,'UI Error: Unknown widget action '..first..'; use attributes or an event name' end
     end
     forwarded._ui_parent,forwarded._ui_member=args._ui_parent,true
+    forwarded._source_location=args._source_location
     local handler=INPUT_EVENTS.is_handler('ui',forwarded)
     if action=='blur' and not handler then
         if #args~=1 then return function() return false,'UI Error: Widget blur takes no attributes' end end
@@ -13033,7 +16014,7 @@ engine.ui=function(ctx,state,args)
     if action=='frame' or action=='box' then action='panel' end
     if action=='icon' then action='image' end
     if action=='toggle' then action='checkbox' end
-    local function fail(why) return false,'UI Error: '..tostring(why) end
+    local function fail(why) ENGINE_UI.images.prune(ctx);return false,'UI Error: '..tostring(why) end
     if args._input_handler or INPUT_EVENTS.is_handler('ui',args) then return INPUT_EVENTS.register(ctx,args,'ui') end
     if action=='create' then
         local fields,why=ENGINE_UI.attributes(ctx,args,2,{name=true,width=true,height=true})
@@ -13143,7 +16124,9 @@ engine.ui=function(ctx,state,args)
         if action=='toast' then w.duration=2.5 end
         for key,value in pairs(fields) do w[key]=value end
         if action=='modal' and w.parent then return fail('modal must be a root widget') end
-        if action=='image' and not (ctx.sprite_states and ctx.sprite_states[w.sprite]) then return fail('Define the image sprite first') end
+        if action=='image' then
+            local why=ENGINE_UI.images.prepare(ctx,w);if why then ENGINE_UI.images.prune(ctx);return fail(why) end
+        end
         if w.style and not ui.styles[w.style] then return fail('Define style '..w.style..' before using it') end
         if w.tabs then
             local tabs=ui.widgets[w.tabs]
@@ -13179,7 +16162,27 @@ engine.ui=function(ctx,state,args)
         if ENGINE_UI.scrollable[action] then ui.wheel_widgets=ui.wheel_widgets+1 end
         ui.widgets[name]=w;ui.order[#ui.order+1]=w;w.surface.dirty=true;ui.layout_dirty=true;return true
     end
-    if action=='off' or action=='clear' or action=='remove' and #args>2 then
+    if action=='reload' then
+        if #args~=2 or w.kind~='image' or not w.image_resource then return fail('reload requires a standard image widget') end
+        local previous=w.image_resource;local cache=ctx.ui_images
+        local replacement,why=ENGINE_UI.images.decode(previous.path)
+        if not replacement then return fail(why) end
+        if cache.bytes-previous.bytes+replacement.bytes>ENGINE_UI.images.limit then return fail('UI images exceed the 128 MiB limit') end
+        for _,control in ipairs(ui.order) do
+            if control.image_resource==previous and
+                ((control.slice_left or 0)+(control.slice_right or 0)>replacement.w or
+                 (control.slice_top or 0)+(control.slice_bottom or 0)>replacement.h) then return fail('Slice borders exceed the replacement image') end
+        end
+        cache.serial=(cache.serial or 0)+1;replacement.serial=cache.serial
+        cache.entries[previous.path]=replacement;cache.bytes=cache.bytes-previous.bytes+replacement.bytes
+        for key,raster in pairs(cache.rasters or {}) do
+            if raster.path==previous.path then cache.rasters[key]=nil;cache.raster_bytes=cache.raster_bytes-raster.bytes end
+        end
+        for _,control in ipairs(ui.order) do
+            if control.image_resource==previous then control.image_resource=replacement;control.surface.dirty=true end
+        end
+        return true
+    elseif action=='off' or action=='clear' or action=='remove' and #args>2 then
         if #args>3 then return fail(action..' takes a control name and optional event kind') end
         local kind=args[3] and safe_trim(tostring(args[3])):lower()
         if kind=='all' then kind=nil end
@@ -13239,7 +16242,10 @@ engine.ui=function(ctx,state,args)
         for k,v in pairs(fields) do if ENGINE_UI.defaults[k]~=nil or k=='font' then candidate.inline[k]=v end end
         ENGINE_UI.apply_style(candidate,ui)
         why=ENGINE_UI.validate(candidate);if why then return fail(why) end
-        if w.kind=='image' and not (ctx.sprite_states and ctx.sprite_states[candidate.sprite]) then return fail('Define the image sprite first') end
+        if w.kind=='image' then
+            if fields.sprite then candidate.file='' end
+            local why=ENGINE_UI.images.prepare(ctx,candidate);if why then ENGINE_UI.images.prune(ctx);return fail(why) end
+        end
         local value=fields.value
         if w.kind=='checkbox' then value=fields.checked;if value==nil then value=w.checked end
         elseif value==nil then
@@ -13252,6 +16258,7 @@ engine.ui=function(ctx,state,args)
             if k~='value' and k~='checked' and k~='visible' then w[k]=v end
         end
         if w.kind=='tree' and (fields.items or fields.depths) then w.collapsed={};ENGINE_UI.tree_rows(w) end
+        if w.kind=='image' then w.file=candidate.file;w.image_resource=candidate.image_resource;ENGINE_UI.images.prune(ctx) end
         w.inline=candidate.inline
         ENGINE_UI.restyle(ui)
         if ENGINE_UI.valued[w.kind] then
@@ -13277,6 +16284,7 @@ local function release_canvas_buffers(ctx)
         end
     end
     ctx.canvas_states = nil
+    ctx.canvas_references = nil
     ctx.canvas_selected = nil
     ctx.canvas_state = nil
 end
@@ -14753,8 +17761,8 @@ engine["clipboard"]=function(ctx,state,args)
 end
 
 -- Named fields can appear in any order and can be grouped with commas.
-engine["network"] = function(ctx,state,args)
-    if args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('network',args) then
+engine["network"] = function(ctx,state,args,identity,destination)
+    if not identity and (args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('network',args)) then
         return INPUT_EVENTS.register(ctx,args,'network')
     end
     local action=tostring(args[1] or ""):lower()
@@ -14763,10 +17771,13 @@ engine["network"] = function(ctx,state,args)
         max_peers=1,max_pending=1,max_clients=1,event_limit=1,queue_limit=1,
         connection_rate=1,address_rate=1,message_rate=1,byte_rate=1,handshake_timeout=1,read_timeout=1}
     local join_options={};for key,value in pairs(options) do join_options[key]=value end;join_options.timeout=1
-    local allowed={host=options,join=join_options,invite={name=1,into=1,address=1},decode={invite=1,into=1},
+    local allowed={host=options,join=join_options,ref={name=1,into=1},invite={name=1,into=1,address=1},decode={invite=1,into=1},
         send={name=1,peer=1,text=1,data=1,into=1},receive={name=1,into=1},
         status={name=1,into=1},close={name=1,peer=1},configure={budget=1},addresses={into=1}}
-    if not allowed[action] then return false,"Network Error: Expected addresses, host, join, invite, decode, send, receive, status, close, or configure" end
+    if not allowed[action] then return false,"Network Error: Expected addresses, host, join, ref, invite, decode, send, receive, status, close, or configure" end
+    if identity and not ({invite=true,send=true,receive=true,status=true,close=true})[action] then
+        return false,"Network Error: Use invite, send, receive, status, or close with a connection reference"
+    end
     local fields={}
     for i=2,#args do
         local parts,err=split_named_attribute_group(tostring(args[i]))
@@ -14780,9 +17791,20 @@ engine["network"] = function(ctx,state,args)
             fields[key]=value
         end
     end
+    if identity then
+        if fields.name then return false,"Network Error: The reference already identifies a connection" end
+        if destination then
+            if not allowed[action].into then return false,"Network Error: This action does not return data" end
+            if fields.into then return false,"Network Error: Use either into: or ->, not both" end
+            fields.into=destination
+        end
+    end
     local function number(key,default)
         if fields[key]==nil then return default end
-        local value=evaluate_math(ctx,fields[key])
+        local value
+        if key=="timeout" or key=="handshake_timeout" or key=="read_timeout" or key=="budget" then
+            value=evaluate_time_value(ctx,fields[key],1)
+        else value=evaluate_math(ctx,fields[key]) end
         if type(value)~="number" or value~=value or math.abs(value)==math.huge then error(key.." must be numeric") end
         return value
     end
@@ -14818,7 +17840,7 @@ engine["network"] = function(ctx,state,args)
             assert(budget>0,"budget must be above zero (milliseconds)")
             ctx.tcp_budget_ms=budget;return true
         end
-        local name=string_field("name")
+        local name=identity and identity.name or string_field("name")
         assert(name,"name:YourConnection is required")
         if action=="close" and name=="all" then
             if requested_transport=="websocket" then
@@ -14828,6 +17850,9 @@ engine["network"] = function(ctx,state,args)
         end
         local connections=ctx.tcp_connections or {}
         local ep=connections[name]
+        if identity then
+            assert(ep and ep==identity.target,"Connection reference has expired")
+        end
         if action=="host" or action=="join" then
             assert(name~="all","name 'all' is reserved for closing every connection")
             if ep and ep.state~="closed" and ep.state~="error" then error("connection '"..name.."' already exists; close it first") end
@@ -14924,6 +17949,12 @@ engine["network"] = function(ctx,state,args)
         end
         assert(ep,"no connection named '"..name.."'")
         assert(not requested_transport or ep.transport==requested_transport,"Connection is not a WebSocket endpoint")
+        if action=="ref" then
+            assert(fields.into,"ref needs -> | variable or into:variable")
+            local saved,why=assign_command_reference(ctx,fields.into,"network",name,ep)
+            assert(saved,why)
+            return true
+        end
         if action=="invite" then
             assert(ep.mode=="host" and ep.secure and ep.state=="hosting" and ep.invite,"A secure listening host is required")
             assert(fields.into,"into:variable is required")
@@ -15022,6 +18053,22 @@ function INPUT_EVENTS.collect(ctx,binding,dt)
     if binding.code.family=='ui' then return end
     local code=binding.code
     if code.family=='collision' then return end
+    if code.family=='engine_run' then
+        if binding.fired then
+            if not binding.pending and not binding.task then INPUT_EVENTS.cancel(ctx,binding) end
+        elseif code.condition then
+            local previous=ctx.active_scope
+            ctx.active_scope=binding.scope
+            local ok,value=pcall(evaluate_math,ctx,code.condition)
+            ctx.active_scope=previous
+            if ok and not is_fatal(value) and (value==true or type(value)=='number' and value~=0) then
+                binding.fired=true
+                INPUT_EVENTS.emit(binding,{kind='changed',file=ctx.program_file,
+                    condition=code.condition,value=value,dt=dt})
+            end
+        end
+        return
+    end
     if code.family=='change' then
         local value=INPUT_EVENTS.value(ctx,binding,code.target)
         if value~=binding.previous then
@@ -15088,10 +18135,16 @@ PHYSICS3D_SOURCE=[==[
 -- in the main Lua state and every native worker runtime. No OBS access.
 local P={}
 local abs,sqrt,min,max=math.abs,math.sqrt,math.min,math.max
+local band,lshift=require('bit').band,require('bit').lshift
 local function num(t,k,d)
  local v=t[k];if v==nil then v=d end
  assert(type(v)=='number' and v==v and abs(v)<math.huge,'Physics Error: '..k..' must be finite')
  return v
+end
+local function integer(t,key,default,low,high)
+ local value=num(t,key,default)
+ assert(value%1==0 and value>=low and value<=high,'Physics Error: invalid '..key)
+ return value
 end
 local function copy(t,seen,depth)
  if type(t)~='table' then
@@ -15153,7 +18206,41 @@ local function response(b,x,y,z,rx,ry,rz)
  return im(b)+x*ax+y*ay+z*az
 end
 local function wake(b) if b.mass>0 then b.sleeping,b.sleep_time=0,0 end end
-local function normalize(b)
+local normalize
+local function shape_extent(c)
+ local r=c._r;local x,y,z=c.width*.5,c.height*.5,c.depth*.5
+ if c.shape=='box' then
+  return abs(r[1])*x+abs(r[2])*y+abs(r[3])*z,abs(r[4])*x+abs(r[5])*y+abs(r[6])*z,abs(r[7])*x+abs(r[8])*y+abs(r[9])*z
+ elseif c.shape=='capsule' then
+  local extent=y-c.radius
+  return c.radius+abs(r[2])*extent,c.radius+abs(r[5])*extent,c.radius+abs(r[8])*extent
+ end
+ return c.radius,c.radius,c.radius
+end
+local function compound(b)
+ local source=b.colliders
+ assert(type(source)=='table' and #source>0,'Physics Error: a compound needs a nonempty colliders list')
+ local count=0
+ for index in pairs(source) do
+  assert(type(index)=='number' and index%1==0 and index>=1 and index<=#source,'Physics Error: colliders must be a dense list')
+  count=count+1
+ end
+ assert(count==#source,'Physics Error: colliders must be a dense list')
+ local ex,ey,ez=0,0,0
+ local shapes={};b._shapes=shapes
+ for _,definition in ipairs(source) do
+  assert(type(definition)=='table' and definition.shape~='compound','Physics Error: compound parts must be boxes, spheres or capsules')
+  local c={shape=definition.shape,width=definition.width,height=definition.height,depth=definition.depth,radius=definition.radius,
+   x=definition.x,y=definition.y,z=definition.z,yaw=definition.yaw,pitch=definition.pitch,roll=definition.roll,mass=0}
+  normalize(c)
+  local x,y,z=shape_extent(c)
+  ex,ey,ez=max(ex,abs(c.x)+x),max(ey,abs(c.y)+y),max(ez,abs(c.z)+z)
+  c._local_r=c._r;c._r={};c._local_x,c._local_y,c._local_z=c.x,c.y,c.z
+  shapes[#shapes+1]=c
+ end
+ b.width,b.height,b.depth=2*ex,2*ey,2*ez
+end
+normalize=function(b)
  b.x,b.y,b.z=num(b,'x',0),num(b,'y',0),num(b,'z',0)
  b.vx,b.vy,b.vz=num(b,'vx',0),num(b,'vy',0),num(b,'vz',0)
  b.wx,b.wy,b.wz=num(b,'wx',0),num(b,'wy',0),num(b,'wz',0)
@@ -15161,12 +18248,16 @@ local function normalize(b)
  b.torque_x,b.torque_y,b.torque_z=num(b,'torque_x',0),num(b,'torque_y',0),num(b,'torque_z',0)
  if b.ccd~=nil then assert(b.ccd==0 or b.ccd==1,'Physics Error: ccd must be 0 or 1') end
  b.mass=num(b,'mass',1);assert(b.mass>=0,'Physics Error: mass must be nonnegative')
- b.shape=b.shape or 'box';assert(b.shape=='box' or b.shape=='sphere','Physics Error: shape must be box or sphere')
+ b.shape=b.shape or 'box';assert(b.shape=='box' or b.shape=='sphere' or b.shape=='capsule' or b.shape=='compound',
+  'Physics Error: shape must be box, sphere, capsule or compound')
  b.friction=num(b,'friction',.65);b.bounce=num(b,'bounce',.08)
  assert(b.friction>=0 and b.bounce>=0 and b.bounce<=1,'Physics Error: invalid friction or bounce')
- if b.shape=='sphere' then
+ if b.shape=='compound' then compound(b)
+ elseif b.shape=='sphere' or b.shape=='capsule' then
   b.radius=num(b,'radius',.5);assert(b.radius>0,'Physics Error: radius must be positive')
-  b.width,b.height,b.depth=b.radius*2,b.radius*2,b.radius*2
+  b.height=b.shape=='capsule' and num(b,'height',b.radius*2) or b.radius*2
+  assert(b.height>=b.radius*2,'Physics Error: capsule height must be at least twice its radius')
+  b.width,b.depth=b.radius*2,b.radius*2
  else
   b.width,b.height,b.depth=num(b,'width',1),num(b,'height',1),num(b,'depth',1)
   assert(min(b.width,b.height,b.depth)>0,'Physics Error: dimensions must be positive')
@@ -15182,7 +18273,13 @@ local function normalize(b)
  assert(q>1e-12 and q<math.huge,'Physics Error: zero or overflowing quaternion')
  b.qx,b.qy,b.qz,b.qw=b.qx/q,b.qy/q,b.qz/q,b.qw/q
  b.sleeping=b.sleeping or 0;assert(b.sleeping==0 or b.sleeping==1,'Physics Error: sleeping must be 0 or 1')
- if b.mass==0 then b.vx,b.vy,b.vz,b.wx,b.wy,b.wz=0,0,0,0,0,0 end
+ b._kinematic=integer(b,'kinematic',0,0,1)
+ b._trigger=integer(b,'trigger',0,0,1)
+ local layer=integer(b,'layer',1,1,32);b._mask=integer(b,'mask',4294967295,0,4294967295)
+ b._layer=lshift(1,layer-1)
+ b._offset_x,b._offset_y,b._offset_z=num(b,'offset_x',0),num(b,'offset_y',0),num(b,'offset_z',0)
+ if b._kinematic==1 then b.mass,b.sleeping=0,0 end
+ if b.mass==0 and b._kinematic==0 then b.vx,b.vy,b.vz,b.wx,b.wy,b.wz=0,0,0,0,0,0 end
  b.sleep_time=num(b,'sleep_time',0);b.sleep_support=num(b,'sleep_support',0);b.impact=0
  b._im=b.mass>0 and 1/b.mass or 0
  if b.shape=='sphere' then
@@ -15192,13 +18289,48 @@ local function normalize(b)
  end
  rotation(b)
 end
+local function compatible(a,b)
+ return band(a._mask,b._layer)~=0 and band(b._mask,a._layer)~=0
+end
+local function update_collider(b)
+ if b._shapes then
+  local r=b._r
+  for _,c in ipairs(b._shapes) do
+   local x,y,z=rot(b,c._local_x+b._offset_x,c._local_y+b._offset_y,c._local_z+b._offset_z)
+   c.x,c.y,c.z=b.x+x,b.y+y,b.z+z
+   local a,result=c._local_r,c._r
+   for row=0,6,3 do
+    for col=1,3 do result[row+col]=r[row+1]*a[col]+r[row+2]*a[col+3]+r[row+3]*a[col+6] end
+   end
+  end
+  return
+ end
+ if b._offset_x==0 and b._offset_y==0 and b._offset_z==0 then return end
+ local c=b._collider
+ if not c then
+  c={shape=b.shape,width=b.width,height=b.height,depth=b.depth,radius=b.radius}
+  b._collider=c
+ end
+ local x,y,z=rot(b,b._offset_x,b._offset_y,b._offset_z)
+ c.x,c.y,c.z,c._r=b.x+x,b.y+y,b.z+z,b._r
+end
+local function segment(b)
+ local extent=b.height*.5-b.radius
+ return b._r[2]*extent,b._r[5]*extent,b._r[8]*extent
+end
 local function bounds(b)
- local r=b._r;local x,y,z=b.width*.5,b.height*.5,b.depth*.5
- local ex,ey,ez=b.radius,b.radius,b.radius
- if b.shape=='box' then ex,ey,ez=abs(r[1])*x+abs(r[2])*y+abs(r[3])*z,abs(r[4])*x+abs(r[5])*y+abs(r[6])*z,abs(r[7])*x+abs(r[8])*y+abs(r[9])*z end
- b._minx,b._maxx=b.x-ex-.012,b.x+ex+.012
- b._miny,b._maxy=b.y-ey-.012,b.y+ey+.012
- b._minz,b._maxz=b.z-ez-.012,b.z+ez+.012
+ local c=b._collider or (b._shapes and b._shapes[1]) or b
+ local ex,ey,ez=shape_extent(c)
+ local x1,x2,y1,y2,z1,z2=c.x-ex,c.x+ex,c.y-ey,c.y+ey,c.z-ez,c.z+ez
+ if b._shapes then
+  for index=2,#b._shapes do
+   c=b._shapes[index];ex,ey,ez=shape_extent(c)
+   x1,x2=min(x1,c.x-ex),max(x2,c.x+ex);y1,y2=min(y1,c.y-ey),max(y2,c.y+ey);z1,z2=min(z1,c.z-ez),max(z2,c.z+ez)
+  end
+ end
+ b._minx,b._maxx=x1-.012,x2+.012
+ b._miny,b._maxy=y1-.012,y2+.012
+ b._minz,b._maxz=z1-.012,z2+.012
 end
 local function vertex(b,i)
  local x,y,z=rot(b,(i%2==0 and -1 or 1)*b.width*.5,(math.floor(i/2)%2==0 and -1 or 1)*b.height*.5,(i<4 and -1 or 1)*b.depth*.5)
@@ -15244,7 +18376,55 @@ local function addpoint(points,x,y,z)
  for _,p in ipairs(points) do if (p[1]-x)^2+(p[2]-y)^2+(p[3]-z)^2<.0001 then return end end
  if #points<4 then points[#points+1]={x,y,z} end
 end
+local function clamped(value, low, high) return max(low,min(high,value)) end
+local function capsule_pair(a,b)
+ local ax,ay,az=0,0,0;local bx,by,bz=0,0,0
+ if a.shape=='capsule' then ax,ay,az=segment(a) end
+ if b.shape=='capsule' then bx,by,bz=segment(b) end
+ local rx,ry,rz=a.x-ax-b.x+bx,a.y-ay-b.y+by,a.z-az-b.z+bz
+ local la,lb=ax*ax+ay*ay+az*az,bx*bx+by*by+bz*bz
+ local ab=ax*bx+ay*by+az*bz
+ local ar,br=(ax*rx+ay*ry+az*rz)*.5,(bx*rx+by*ry+bz*rz)*.5
+ local u,v=0,0
+ if la>1e-18 then
+  local denominator=la*lb-ab*ab
+  if denominator>la*lb*1e-12 then u=clamped((ab*br-lb*ar)/denominator,0,1) end
+  if lb>1e-18 then v=clamped((ab*u+br)/lb,0,1) end
+  u=clamped((ab*v-ar)/la,0,1)
+ elseif lb>1e-18 then v=clamped(br/lb,0,1) end
+ local x,y,z=a.x+(2*u-1)*ax,a.y+(2*u-1)*ay,a.z+(2*u-1)*az
+ local nx,ny,nz,d=unit(b.x+(2*v-1)*bx-x,b.y+(2*v-1)*by-y,b.z+(2*v-1)*bz-z)
+ local depth=a.radius+b.radius-d
+ if depth<-.008 then return end
+ local distance=a.radius-depth*.5
+ return nx,ny,nz,depth,{{x+nx*distance,y+ny*distance,z+nz*distance}}
+end
+local function capsule_box(a,b)
+ local x,y,z=invrot(b,a.x-b.x,a.y-b.y,a.z-b.z)
+ local sx,sy,sz=segment(a);local dx,dy,dz=invrot(b,sx,sy,sz)
+ local hx,hy,hz=b.width*.5,b.height*.5,b.depth*.5
+ -- The derivative of squared distance from a line to an AABB is monotone.
+ -- Search its zero on the finite capsule centerline.
+ local lo,hi=-1,1
+ for _=1,34 do
+  local t=(lo+hi)*.5
+  local px,py,pz=x+dx*t,y+dy*t,z+dz*t
+  local dot=(px-clamped(px,-hx,hx))*dx+(py-clamped(py,-hy,hy))*dy+(pz-clamped(pz,-hz,hz))*dz
+  if abs(dot)<1e-13 then lo,hi=t,t;break end
+  if dot>0 then hi=t else lo=t end
+ end
+ local t=(lo+hi)*.5
+ return spherebox({x=a.x+sx*t,y=a.y+sy*t,z=a.z+sz*t,radius=a.radius},b)
+end
 local function manifold(a,b)
+ if a.shape=='capsule' then
+  if b.shape=='box' then return capsule_box(a,b) end
+  return capsule_pair(a,b)
+ end
+ if b.shape=='capsule' then
+  if a.shape=='sphere' then return capsule_pair(a,b) end
+  local x,y,z,d,p=capsule_box(b,a);if x then return -x,-y,-z,d,p end;return
+ end
  if a.shape=='sphere' and b.shape=='sphere' then
   local nx,ny,nz,d=unit(b.x-a.x,b.y-a.y,b.z-a.z);local depth=a.radius+b.radius-d
   if depth<-.008 then return end
@@ -15301,9 +18481,15 @@ local function sweep(s,b)
  -- orientation is held at this substep's orientation; rotation is substepped.
  for i=1,24 do
   local x,y,z=ox+dx*t,oy+dy*t,oz+dz*t
-  local px,py,pz=max(-b.width*.5,min(b.width*.5,x)),max(-b.height*.5,min(b.height*.5,y)),max(-b.depth*.5,min(b.depth*.5,z))
+  local px,py,pz,extra
+  if b.shape=='capsule' then
+   local half=b.height*.5-b.radius
+   px,py,pz,extra=0,clamped(y,-half,half),0,b.radius
+  else
+   px,py,pz,extra=clamped(x,-b.width*.5,b.width*.5),clamped(y,-b.height*.5,b.height*.5),clamped(z,-b.depth*.5,b.depth*.5),0
+  end
   local nx,ny,nz,d=unit(px-x,py-y,pz-z)
-  local gap=d-s.radius
+  local gap=d-s.radius-extra
   if gap<.0001 then
    if t==0 then return end
    nx,ny,nz=rot(b,nx,ny,nz);return t,nx,ny,nz
@@ -15354,6 +18540,77 @@ local function contact(list,a,b,x,y,z,depth,point,key,cache)
   impulse(b,nx*c.lambda,ny*c.lambda,nz*c.lambda,bx,by,bz)
  end
  list[#list+1]=c
+end
+local function terrain_height(field,x,z)
+ local u,v=(x-field.x)/field.dx,(z-field.z)/field.dz
+ if u<0 or v<0 or u>field.columns-1 or v>field.rows-1 then return end
+ local ix,iz=min(field.columns-2,math.floor(u)),min(field.rows-2,math.floor(v))
+ local a=iz*field.columns+ix+1
+ local h=field.heights
+ local fx,fz=u-ix,v-iz
+ local left,right,back,front=h[a],h[a+1],h[a+field.columns],h[a+field.columns+1]
+ local dx,dz,height
+ if fx+fz<=1 then
+  dx,dz=right-left,back-left;height=left+fx*dx+fz*dz
+ else
+  dx,dz=front-back,front-right;height=front-(1-fx)*dx-(1-fz)*dz
+ end
+ local nx,ny,nz=unit(-dx*field.scale/field.dx,1,-dz*field.scale/field.dz)
+ return field.y+height*field.scale,nx,ny,nz
+end
+local function terrain_surface(terrains,y,x,z)
+ local height,nx,ny,nz=y,0,1,0
+ for _,field in ipairs(terrains) do
+  local h,a,b,c=terrain_height(field,x,z)
+  if h and h>height then height,nx,ny,nz=h,a,b,c end
+ end
+ return height,nx,ny,nz
+end
+local function ground_contacts(contacts,b,c,ground,y,key,cache,solve_contact,terrains)
+ if c.shape=='sphere' or c.shape=='capsule' then
+  local sx,sy,sz=0,0,0
+  if c.shape=='capsule' then sx,sy,sz=segment(c) end
+  local first=sx==0 and sy==0 and sz==0 and 1 or -1
+  local found=false
+  for side=first,1,2 do
+   local x,z=c.x+side*sx,c.z+side*sz
+   local h,nx,ny,nz=y,0,1,0
+   if terrains then h,nx,ny,nz=terrain_surface(terrains,y,x,z) end
+   local depth=(h-c.y-side*sy)*ny+c.radius
+   if depth>=-.008 then
+    found=true
+    if solve_contact then
+     local px,py,pz=x-nx*c.radius,c.y+side*sy-ny*c.radius,z-nz*c.radius
+     if nx==0 and nz==0 then py=h end
+     contact(contacts,b,ground,-nx,-ny,-nz,depth,{px,py,pz},key..side,cache)
+    end
+   end
+  end
+  return found
+ end
+ local points={}
+ for i=0,7 do
+  local x,py,z=vertex(c,i);local h,nx,ny,nz=y,0,1,0
+  if terrains then h,nx,ny,nz=terrain_surface(terrains,y,x,z) end
+  local depth=(h-py)*ny
+  if depth>=-.008 then points[#points+1]={x,h,z,i,depth,nx,ny,nz} end
+ end
+ if solve_contact then
+  for i=1,min(4,#points) do local p=points[i];contact(contacts,b,ground,-p[6],-p[7],-p[8],p[5],p,key..p[4],cache) end
+ end
+ return #points>0
+end
+local function observe(touching,a,b,kind)
+ local low,high=min(a,b),max(a,b)
+ touching[kind..':'..low..':'..high]={a=low,b=high,kind=kind}
+end
+local function shape_contacts(contacts,a,b,shape_a,shape_b,key,cache,solve_contact)
+ local x,y,z,depth,points=manifold(shape_a,shape_b)
+ if not x then return false end
+ if solve_contact then
+  for i,point in ipairs(points) do contact(contacts,a,b,x,y,z,depth,point,key..i,cache) end
+ end
+ return true
 end
 local function solve(c)
  local a,b=c.a,c.b
@@ -15431,7 +18688,7 @@ function P.step(input,seconds,checkpoint)
  assert(type(seconds)=='number' and seconds==seconds and seconds>=0 and seconds<math.huge,'Physics Error: seconds must be finite and nonnegative')
  local started=P.clock and P.clock() or os.clock()*1000;local s={}
  for key,value in pairs(input) do
-  if key~='poses' and key~='index' and key~='stats' and key~='hits' and key~='cache' then s[key]=copy(value) end
+  if key~='poses' and key~='index' and key~='stats' and key~='hits' and key~='cache' and key~='events' and key~='overlaps' then s[key]=copy(value) end
  end
  s.cache=seconds==0 and copy(input.cache or {}) or (input.cache or {})
  local bodies,map=s.bodies,{}
@@ -15443,15 +18700,36 @@ function P.step(input,seconds,checkpoint)
  local n=#bodies;local counted=0
  for k,b in pairs(bodies) do assert(type(k)=='number' and k%1==0 and k>=1 and k<=n,'Physics Error: bodies must be dense');counted=counted+1 end
  assert(counted==n,'Physics Error: bodies must be dense')
+ local monitor=integer(s,'watch_contacts',0,0,1)==1 or type(input.overlaps)=='table' and #input.overlaps>0
  for i,b in ipairs(bodies) do
   assert(type(b)=='table','Physics Error: invalid body');b.id=b.id or i
   assert(type(b.id)=='number' and b.id>0 and b.id%1==0 and not map[b.id],'Physics Error: unique positive body ids required')
   map[b.id]=b;normalize(b)
+  if b._trigger==1 then monitor=true end
+  update_collider(b)
   if checkpoint and i%64==0 then checkpoint() end
  end
  local ground={id=0,shape='box',mass=0,x=0,y=0,z=0,vx=0,vy=0,vz=0,wx=0,wy=0,wz=0,
   qx=0,qy=0,qz=0,qw=1,_im=0,_ix=0,_iy=0,_iz=0,friction=num(s,'ground_friction',.75),bounce=num(s,'ground_bounce',.08),_r={1,0,0,0,1,0,0,0,1},sleeping=0,impact=0}
+ ground._layer=lshift(1,integer(s,'ground_layer',1,1,32)-1);ground._mask=integer(s,'ground_mask',4294967295,0,4294967295)
  local ground_y=num(s,'ground',0);local gravity=num(s,'gravity',-9.81)
+ local terrains=s.terrains
+ if terrains~=nil then
+  assert(type(terrains)=='table','Physics Error: terrains must be a list')
+  for _,field in ipairs(terrains) do
+   assert(type(field)=='table','Physics Error: invalid terrain')
+   for _,key in ipairs({'x','y','z'}) do field[key]=num(field,key,0) end
+   field.dx,field.dz,field.scale=num(field,'dx',1),num(field,'dz',1),num(field,'scale',1)
+   local cols,rows=field.columns,field.rows
+   assert(type(cols)=='number' and type(rows)=='number' and cols>=2 and rows>=2 and cols%1==0 and rows%1==0 and
+          field.dx>0 and field.dz>0 and field.scale>0 and type(field.heights)=='table' and #field.heights==cols*rows,
+          'Physics Error: terrain needs dimensions, positive spacing and matching heights')
+   for i=1,#field.heights do
+    local h=field.heights[i]
+    assert(type(h)=='number' and h==h and abs(h)<math.huge,'Physics Error: terrain heights must be finite')
+   end
+  end
+ end
  local damping=num(s,'damping',.06);local sleep_after=num(s,'sleep_after',.8)
  assert(damping>=0 and sleep_after>=0 and ground.friction>=0 and ground.bounce>=0 and ground.bounce<=1,'Physics Error: invalid damping, sleep or ground material')
  local max_step=num(s,'substep',1/120);local iterations=num(s,'iterations',10)
@@ -15474,16 +18752,31 @@ function P.step(input,seconds,checkpoint)
  local steps=seconds>0 and math.ceil(seconds/max_step) or 0;local h=steps>0 and seconds/steps or max_step
  assert(steps<math.huge,'Physics Error: duration/substep ratio overflow')
  local stats={pairs=0,contacts=0,ccd_hits=0,substeps=steps,awake=0,sleeping=0,bodies=n,solve_ms=0}
+ local overlaps,events={},{}
+ if monitor and input.overlaps then
+  assert(type(input.overlaps)=='table','Physics Error: overlaps must be a list')
+  for _,pair in ipairs(input.overlaps) do
+   assert(type(pair)=='table' and type(pair.a)=='number' and type(pair.b)=='number' and
+        (pair.kind=='trigger' or pair.kind=='collision'),'Physics Error: invalid overlap record')
+   overlaps[pair.kind..':'..pair.a..':'..pair.b]={kind=pair.kind,a=pair.a,b=pair.b}
+  end
+ end
  for sub=1,steps do
+  local touching=monitor and {} or nil
   if checkpoint then checkpoint() end
   for _,b in ipairs(bodies) do
    if b.sleeping==1 and b.sleep_support and b.sleep_support~=0 then
     local support=map[b.sleep_support]
-    if not support or support.mass>0 and support.sleeping~=1 then wake(b) end
+    if not support or not compatible(b,support) or support._trigger==1 or support._kinematic==1 or support.mass>0 and support.sleeping~=1 then wake(b) end
    end
    if b.mass>0 and b.sleeping==1 and b.vx*b.vx+b.vy*b.vy+b.vz*b.vz+b.wx*b.wx+b.wy*b.wy+b.wz*b.wz>.001 then wake(b) end
    if b.sleeping==1 and abs(b.fx)+abs(b.fy)+abs(b.fz)+abs(b.torque_x)+abs(b.torque_y)+abs(b.torque_z)>1e-8 then wake(b) end
    b._ox,b._oy,b._oz=b.x,b.y,b.z;b._supported=false
+   if b._collider then
+    local c=b._collider;c._ox,c._oy,c._oz=c.x,c.y,c.z
+   elseif b._shapes then
+    for _,c in ipairs(b._shapes) do c._ox,c._oy,c._oz=c.x,c.y,c.z end
+   end
    if b.mass>0 and b.sleeping~=1 then
     b.vx,b.vy,b.vz=b.vx+b.fx*b._im*h,b.vy+(gravity+b.fy*b._im)*h,b.vz+b.fz*b._im*h
     local tx,ty,tz=inertia(b,b.torque_x,b.torque_y,b.torque_z)
@@ -15491,38 +18784,52 @@ function P.step(input,seconds,checkpoint)
     local drag=1/(1+damping*h)
     b.vx,b.vy,b.vz=b.vx*drag,b.vy*drag,b.vz*drag
     b.wx,b.wy,b.wz=b.wx*drag,b.wy*drag,b.wz*drag
+   end
+   if b._kinematic==1 or b.mass>0 and b.sleeping~=1 then
     b.x,b.y,b.z=b.x+b.vx*h,b.y+b.vy*h,b.z+b.vz*h
     local x,y,z,w=b.qx,b.qy,b.qz,b.qw;local wx,wy,wz=b.wx*h*.5,b.wy*h*.5,b.wz*h*.5
     b.qx,b.qy,b.qz,b.qw=x+wx*w+wy*z-wz*y,y-wx*z+wy*w+wz*x,z+wx*y-wy*x+wz*w,w-wx*x-wy*y-wz*z
     local q=sqrt(b.qx*b.qx+b.qy*b.qy+b.qz*b.qz+b.qw*b.qw)
     b.qx,b.qy,b.qz,b.qw=b.qx/q,b.qy/q,b.qz/q,b.qw/q;rotation(b)
    end
+   update_collider(b)
   end
   local forced={}
   for _,a in ipairs(bodies) do
-   if a.mass>0 and a.sleeping~=1 and a.shape=='sphere' and a.ccd~=0 then
+   if a.mass>0 and a.sleeping~=1 and a.shape=='sphere' and a._trigger==0 and a.ccd~=0 then
     local best,best_b,nx,ny,nz=1
-    for _,b in ipairs(bodies) do if a~=b and not connected[min(a.id,b.id)..':'..max(a.id,b.id)] then
-     local t,x,y,z=sweep(a,b)
-     if t and t<best then best,best_b,nx,ny,nz=t,b,x,y,z end
+    for _,b in ipairs(bodies) do if a~=b and b._trigger==0 and compatible(a,b) and not connected[min(a.id,b.id)..':'..max(a.id,b.id)] then
+     if b._shapes then
+      for _,shape in ipairs(b._shapes) do
+       local t,x,y,z=sweep(a._collider or a,shape)
+       if t and t<best then best,best_b,nx,ny,nz=t,b,x,y,z end
+      end
+     else
+      local t,x,y,z=sweep(a._collider or a,b._collider or b)
+      if t and t<best then best,best_b,nx,ny,nz=t,b,x,y,z end
+     end
     end end
     if best_b then
      a.x,a.y,a.z=a._ox+(a.x-a._ox)*best,a._oy+(a.y-a._oy)*best,a._oz+(a.z-a._oz)*best
+     update_collider(a)
      forced[#forced+1]={a,best_b,nx,ny,nz};stats.ccd_hits=stats.ccd_hits+1
     end
    end
    bounds(a)
   end
   local contacts={};local oldcache=s.cache;local nextcache={}
-  for _,b in ipairs(bodies) do if b.mass>0 and b.sleeping~=1 then
-   if b.shape=='sphere' then
-    local depth=ground_y-b.y+b.radius
-    if depth>=-.008 then contact(contacts,b,ground,0,-1,0,depth,{b.x,ground_y,b.z},b.id..':0:1',oldcache) end
+  for _,b in ipairs(bodies) do if compatible(b,ground) and (b.mass>0 and (b.sleeping~=1 or monitor) or b._trigger==1) then
+   local kind=b._trigger==1 and 'trigger' or 'collision'
+   local is_solid=b._trigger==0 and b.sleeping~=1
+   local found=false
+   if b._shapes then
+    for index,shape in ipairs(b._shapes) do
+     found=ground_contacts(contacts,b,shape,ground,ground_y,b.id..':0:'..index..':',oldcache,is_solid,terrains) or found
+    end
    else
-    local points={}
-    for i=0,7 do local x,y,z=vertex(b,i);if y<=ground_y+.008 then points[#points+1]={x,ground_y,z,i,ground_y-y} end end
-    for i=1,min(4,#points) do local p=points[i];contact(contacts,b,ground,0,-1,0,p[5],p,b.id..':0:'..p[4],oldcache) end
+    found=ground_contacts(contacts,b,b._collider or b,ground,ground_y,b.id..':0:',oldcache,is_solid,terrains)
    end
+   if monitor and found then observe(touching,b.id,0,kind) end
   end end
   local ordered={};for i,b in ipairs(bodies) do ordered[i]=b end
   table.sort(ordered,function(a,b) return a._minx<b._minx or a._minx==b._minx and a.id<b.id end)
@@ -15531,15 +18838,28 @@ function P.step(input,seconds,checkpoint)
    if checkpoint and i%32==0 then checkpoint() end
    for j=i+1,n do
     local b=ordered[j];if b._minx>a._maxx then break end
-    if (a.mass>0 or b.mass>0) and not (a.sleeping==1 and (b.sleeping==1 or b.mass==0)) and not (b.sleeping==1 and a.mass==0) and
+    local sensor=a._trigger==1 or b._trigger==1
+    local dynamic=a.mass>0 or b.mass>0
+    local active=dynamic and not (a.sleeping==1 and (b.sleeping==1 or b.mass==0 and b._kinematic==0)) and not (b.sleeping==1 and a.mass==0 and a._kinematic==0)
+    if (active or sensor or monitor and dynamic) and compatible(a,b) and
        a._miny<=b._maxy and b._miny<=a._maxy and a._minz<=b._maxz and b._minz<=a._maxz then
      local key=min(a.id,b.id)..':'..max(a.id,b.id)
      if not connected[key] then
       stats.pairs=stats.pairs+1
-      local nx,ny,nz,depth,points=manifold(a,b)
-      if nx then
+      local contact_found=false
+      local solid=active and not sensor
+      if a._shapes or b._shapes then
+       local as=a._shapes or {a._collider or a}
+       local bs=b._shapes or {b._collider or b}
+       for ai,c in ipairs(as) do for bi,d in ipairs(bs) do
+        contact_found=shape_contacts(contacts,a,b,c,d,key..':'..ai..':'..bi..':',oldcache,solid) or contact_found
+       end end
+      else
+       contact_found=shape_contacts(contacts,a,b,a._collider or a,b._collider or b,key..':',oldcache,solid)
+      end
+      if contact_found then
        pairs_seen[key]=true
-       for k,p in ipairs(points) do contact(contacts,a,b,nx,ny,nz,depth,p,key..':'..k,oldcache) end
+       if monitor then observe(touching,a.id,b.id,sensor and 'trigger' or 'collision') end
       end
      end
     end
@@ -15548,8 +18868,18 @@ function P.step(input,seconds,checkpoint)
   for _,f in ipairs(forced) do
    local a,b,nx,ny,nz=f[1],f[2],f[3],f[4],f[5];local key=min(a.id,b.id)..':'..max(a.id,b.id)
    if not pairs_seen[key] then
-    contact(contacts,a,b,nx,ny,nz,0,{a.x+nx*a.radius,a.y+ny*a.radius,a.z+nz*a.radius},key..':ccd',oldcache)
+    local c=a._collider or a
+    contact(contacts,a,b,nx,ny,nz,0,{c.x+nx*a.radius,c.y+ny*a.radius,c.z+nz*a.radius},key..':ccd',oldcache)
+    if monitor then observe(touching,a.id,b.id,'collision') end
    end
+  end
+  if monitor then
+   local changed={}
+   for key,pair in pairs(touching) do if not overlaps[key] then changed[#changed+1]={kind=pair.kind,a=pair.a,b=pair.b,phase='enter',substep=sub} end end
+   for key,pair in pairs(overlaps) do if not touching[key] then changed[#changed+1]={kind=pair.kind,a=pair.a,b=pair.b,phase='exit',substep=sub} end end
+   table.sort(changed,function(a,b) if a.a~=b.a then return a.a<b.a end;if a.b~=b.b then return a.b<b.b end;return a.kind<b.kind end)
+   for _,event in ipairs(changed) do events[#events+1]=event end
+   overlaps=touching
   end
   for iteration=1,iterations do
    if checkpoint then checkpoint() end
@@ -15567,6 +18897,7 @@ function P.step(input,seconds,checkpoint)
    end
   end
   s.cache=nextcache
+  for _,b in ipairs(bodies) do if b._collider or b._shapes then update_collider(b) end end
   for _,b in ipairs(bodies) do if b.mass>0 and b.sleeping~=1 then
    local motion=b.vx*b.vx+b.vy*b.vy+b.vz*b.vz+b.wx*b.wx+b.wy*b.wy+b.wz*b.wz
    if b._supported and motion<.008 then b.sleep_time=b.sleep_time+h else b.sleep_time=0 end
@@ -15574,6 +18905,11 @@ function P.step(input,seconds,checkpoint)
   end end
  end
  s.poses={};s.hits={};s.index={}
+ if monitor then
+  s.events=events;s.overlaps={}
+  for _,pair in pairs(overlaps) do s.overlaps[#s.overlaps+1]=pair end
+  table.sort(s.overlaps,function(a,b) if a.a~=b.a then return a.a<b.a end;if a.b~=b.b then return a.b<b.b end;return a.kind<b.kind end)
+ end
  for i,b in ipairs(bodies) do
   s.index[b.id]=i
   if b.impact>.8 then s.hits[#s.hits+1]={id=b.id,speed=b.impact} end
@@ -15631,7 +18967,7 @@ end
 engine.physics=function(ctx,state,args)
     local fields,why=physics3d_arguments(args);if not fields then return false,why end
     local input=resolve_path(ctx,fields.state);if is_fatal(input) then return false,input.msg end
-    local seconds=evaluate_math(ctx,fields.seconds);if is_fatal(seconds) then return false,seconds.msg end
+    local seconds=evaluate_time_value(ctx,fields.seconds,1000);if is_fatal(seconds) then return false,seconds.msg end
     local ok,result=pcall(PHYSICS3D.step,input,seconds)
     if not ok then return false,tostring(result) end
     local written=update_variable_state(ctx,fields.into,result)
@@ -15669,6 +19005,10 @@ local native_worker_struct = [[
         char *result_data;
         unsigned int result_capacity;
         unsigned int result_length;
+        void *debug_event;
+        volatile int debug_pc;
+        volatile int debug_step;
+        char *debug_values;
     } im3_native_job;
 ]]
 
@@ -15679,7 +19019,8 @@ local native_worker_code = [=[
         "typedef unsigned long (__stdcall *im3_native_proc)(void *);" or
         "typedef void *(*im3_native_proc)(void *);"
     local os_api = ffi.os == "Windows" and
-        "unsigned long __stdcall WaitForSingleObject(void *, unsigned long);" or
+        [[unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+          unsigned long __stdcall WaitForMultipleObjects(unsigned long, void *const *, int, unsigned long);]] or
         [[
             long write(int, const void *, size_t);
             struct im3_native_pollfd { int fd; short events; short revents; };
@@ -15781,11 +19122,39 @@ local native_worker_code = [=[
                     return current
                 end
                 local pc, steps = payload.start, payload.steps
+                local debugger=payload.debugger
+                local stepping=false
+                local events=debugger and ffi.new("void *[2]",{job[0].cancel_event,job[0].debug_event})
+                local function pause_worker(index)
+                    local lines={}
+                    for _,path in ipairs(debugger.watches) do
+                        local value=vars[path:match("^[%a_][%w_]*")]
+                        for segment in path:gmatch("[%.%[][^%.%[%]]+") do
+                            if type(value)~="table" then value=nil;break end
+                            local field=segment:sub(2)
+                            if segment:sub(1,1)=="[" then field=tonumber(field) end
+                            if field~=nil then value=rawget(value,field) else value=nil end
+                        end
+                        local kind=type(value)
+                        if kind=="table" or kind=="function" then value="<"..kind..">" end
+                        lines[#lines+1]=path.."\t"..tostring(value):sub(1,220):gsub("[%c]"," ")
+                    end
+                    local snapshot=table.concat(lines,"\n"):sub(1,8191)
+                    ffi.copy(job[0].debug_values,snapshot,#snapshot)
+                    job[0].debug_values[#snapshot]=0
+                    job[0].debug_pc=index
+                    if kernel.WaitForMultipleObjects(2,events,0,0xffffffff)~=1 then return false end
+                    stepping=job[0].debug_step==1
+                    return true
+                end
                 for count = 1, 1000000 do
                     if count % 64 == 0 and cancelled() then return nil end
                     local step = steps[pc]
                     if not step then error("worker label reached code outside its computation") end
                     local cmd, args = step.cmd, step.args
+                    if debugger and cmd~="label" and (stepping or debugger.breaks[pc]) and not pause_worker(pc) then
+                        return nil
+                    end
                     if cmd == "label" then
                         pc = pc + 1
                     elseif cmd == "var" then
@@ -16930,6 +20299,7 @@ end
 local function native_worker_release_native(task)
     native_worker_join(task)
     if task.handle then native_worker_api.CloseHandle(task.handle); task.handle = nil end
+    if task.debug_event then native_worker_api.CloseHandle(task.debug_event);task.debug_event=nil end
     if task.cancel_event then
         native_worker_api.CloseHandle(task.cancel_event)
         task.cancel_event = nil
@@ -16958,6 +20328,7 @@ local function native_worker_release_native(task)
     elseif task.state then ffi.C.lua_close(task.state); task.state = nil end
     task.slot, task.entry, task.map_buffer = nil, nil, nil
     task.payload_buffer,task.result_buffer = nil,nil
+    task.debug_buffer=nil
     task.decoder = nil
     if task.job then
         task.job[0].result_data=nil
@@ -17218,8 +20589,10 @@ local function native_worker_prepare_program(queue, labels, start)
         if cmd == "physics" then
             local fields,problem=physics3d_arguments(args);if not fields then error(problem) end
             local _,why=native_worker_pure_expression(fields.state);if why then error(why) end
-            _,why=native_worker_pure_expression(fields.seconds);if why then error(why) end
-            entry.cmd="var";entry.args={fields.into,"physics_step("..fields.state..","..fields.seconds..")"}
+            local seconds=explicit_time_value(fields.seconds,1000)
+            local expression=seconds and tostring(seconds) or fields.seconds
+            _,why=native_worker_pure_expression(expression);if why then error(why) end
+            entry.cmd="var";entry.args={fields.into,"physics_step("..fields.state..","..expression..")"}
             entry.target=assignment(fields.into)
             visit(pc+1)
         elseif cmd == "return" then
@@ -17265,7 +20638,7 @@ local function native_worker_prepare_program(queue, labels, start)
     if not has_return then
         return nil, "Native Worker Error: worker label needs a reachable !return"
     end
-    local program={steps=reachable,labels=targets,start=start,sources=sources}
+    local program={steps=reachable,labels=targets,start=start,sources=sources,queue=queue}
     -- Backward liveness: capture a root only if some path reads its incoming
     -- value before a whole-root assignment. Branches and loop back-edges are
     -- included; a nested write/append reads its existing container and indexes.
@@ -17338,7 +20711,7 @@ local function native_worker_prepare_label(ctx, name)
                                          label.index)
 end
 
-local function native_worker_prepare_block(ctx, block)
+local function native_worker_prepare_block(ctx, block, origin)
     local inner = block:match("^%s*(%b{})%s*$")
     if not inner then
         return nil, "Native Worker Error: invalid { ... } block"
@@ -17349,16 +20722,17 @@ local function native_worker_prepare_block(ctx, block)
         cache={map={},order={},size=0,next=1};owner.native_worker_blocks=cache
     end
     local key=tostring(ctx.context_id or 0)..":"..block
-    if cache.map[key] then return cache.map[key] end
+    if not origin and cache.map[key] then return cache.map[key] end
     -- Keep inline labels private to the worker.
     local source = setmetatable({global_registry = {}}, {__index = ctx})
     local queue, labels = compile_block_text(source, inner:sub(2, -2),
-                                              ctx.context_id or 0)
+                                              ctx.context_id or 0,nil,origin)
     if not queue[1] then
         return nil, "Native Worker Error: empty { ... } block"
     end
     local program,problem=native_worker_prepare_program(queue,labels,1)
     if not program then return nil,problem end
+    if origin then return program end
     if cache.size>=32 then
         local old=cache.order[cache.next];cache.map[old]=nil
         cache.order[cache.next]=key;cache.next=cache.next%32+1
@@ -17490,8 +20864,16 @@ local function native_worker_launch(ctx, name, operation, args)
             task.job[0].cancel_event = task.cancel_event
             task.job[0].cancel_read = -1
             task.job[0].done_write = -1
+            if args.debug_sites then
+                task.debug_sites=args.debug_sites
+                task.debug_event=native_worker_api.CreateEventA(nil,0,0,nil)
+                assert(task.debug_event~=nil and task.debug_event~=ffi.NULL,"worker debug event creation failed")
+                task.debug_buffer=ffi.new("char[8192]")
+                task.job[0].debug_values=task.debug_buffer
+                task.job[0].debug_event=task.debug_event
+            end
             task.handle = native_worker_api.CreateThread(nil, 0,
-                task.entry, task.job, 0, nil)
+                task.entry,ffi.cast("void *",task.job),0,nil)
             assert(task.handle ~= nil and task.handle ~= ffi.NULL,
                    "CreateThread failed")
         else
@@ -17501,7 +20883,7 @@ local function native_worker_launch(ctx, name, operation, args)
             task.job[0].done_write = task.done_pipe[1]
             task.thread = ffi.new("im3_native_pthread_t[1]")
             assert(native_worker_api.pthread_create(task.thread, nil,
-                   task.entry, task.job) == 0, "pthread_create failed")
+                   task.entry,ffi.cast("void *",task.job))==0,"pthread_create failed")
         end
         task.started = true
         task.phase = "running"
@@ -17657,6 +21039,23 @@ local function native_worker_poll_task(task,deadline)
     native_worker_release_native(task)
 end
 
+function native_worker_debug_pause(program, preferred)
+    for _,task in pairs(program.native_workers or {}) do
+        if (not preferred or task==preferred) and task.debug_event and task.debug_buffer then
+            local pc=tonumber(task.job[0].debug_pc)
+            if pc>0 then return task,task.debug_sites[pc],ffi.string(task.debug_buffer) end
+        end
+    end
+end
+
+function native_worker_debug_continue(task,step)
+    if task.debug_event then
+        task.job[0].debug_step=step and 1 or 0
+        task.job[0].debug_pc=0
+        native_worker_api.SetEvent(task.debug_event)
+    end
+end
+
 local function native_worker_poll_all(ctx,deadline)
     ctx=ctx.native_worker_program or ctx
     local now=function() return engine_tick_now_ms and engine_tick_now_ms() or os.clock()*1000 end
@@ -17722,20 +21121,31 @@ end
 -- !worker | clear | program (all is a compatibility alias)
 -- Readable aliases: get_result, remove, stop_all.
 local worker_action_aliases={get_result="read",remove="release"}
-engine["worker"] = function(ctx, state, args)
-    if args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('worker',args) then
+engine["worker"] = function(ctx, state, args, identity, destination)
+    if not identity and (args._input_handler or INPUT_EVENTS and INPUT_EVENTS.is_handler('worker',args)) then
         return INPUT_EVENTS.register(ctx,args,'worker')
     end
     local command_started=native_worker_now_ms()
     local program_ctx=ctx.native_worker_program or ctx
     local requested = safe_trim(tostring(args[1] or ""))
-    if requested == "stop_all" then
+    if not identity and requested == "stop_all" then
         native_worker_clear(ctx)
         return true
     end
     local action = worker_action_aliases[requested] or requested
-    local name = safe_trim(tostring(args[2] or ""))
-    if resolve_command_value and ({start=true,read=true,cancel=true,release=true,clear=true})[action] and
+    local name = identity and identity.name or safe_trim(tostring(args[2] or ""))
+    if identity then
+        if not ({read=true,cancel=true,release=true})[action] then
+            return false,"Native Worker Error: Use read, cancel, or release with a worker reference"
+        end
+        if #args~=1 or destination and action~="read" then
+            return false,"Native Worker Error: Only read accepts -> | variable"
+        end
+        local task=program_ctx.native_workers and program_ctx.native_workers[name]
+        if not task or task~=identity.target or task.discard then
+            return false,"Native Worker Error: Reference to '"..name.."' has expired"
+        end
+    elseif resolve_command_value and ({start=true,ref=true,read=true,cancel=true,release=true,clear=true})[action] and
        name~='all' and name~='scope' and name~='program' then
         local value=resolve_command_value(ctx,name)
         if is_fatal(value) then return false,'Native Worker Error: '..tostring(value.msg) end
@@ -17744,6 +21154,12 @@ engine["worker"] = function(ctx, state, args)
         if type(value)=='string' or type(value)=='number' then name=tostring(value) end
     end
     if name == "" then return false, "Native Worker Error: missing job name" end
+    if action=="ref" then
+        local task=program_ctx.native_workers and program_ctx.native_workers[name]
+        if not task or task.discard then return false,"Native Worker Error: No job named '"..name.."'" end
+        if #args~=3 then return false,"Native Worker Error: ref needs a result variable" end
+        return assign_command_reference(ctx,args[3],"worker",name,task)
+    end
     if action~="read" and action~="cancel" and action~="release" and action~="clear" then
         local existing=program_ctx.native_workers and program_ctx.native_workers[name]
         if existing and existing.phase=="running" then
@@ -17754,6 +21170,7 @@ engine["worker"] = function(ctx, state, args)
                 local written=update_variable_state(ctx,name,output)
                 if is_fatal(written) then return false,written.msg end
                 existing.output=output
+                register_command_reference(program_ctx,output,"worker",name,existing)
             end
             return true
         end
@@ -17772,7 +21189,8 @@ engine["worker"] = function(ctx, state, args)
                        labels = {}, start = 1}
         elseif action:match("^%b{}$") then
             local err
-            program, err = native_worker_prepare_block(ctx, action)
+            program, err = native_worker_prepare_block(ctx, action,
+                program_ctx.studio_worker_debug and args._task_origin)
             if not program then return false, err end
         else
             local err
@@ -17796,12 +21214,17 @@ engine["worker"] = function(ctx, state, args)
         local payload
         local tail=program.payload_tail or (",steps="..native_worker_lua_literal(program.steps)..
             ",labels="..native_worker_lua_literal(program.labels)..",start="..tostring(program.start).."}")
+        local debug_sites,debugger
+        if program_ctx.studio_worker_debug and ffi.os=="Windows" then
+            debug_sites,debugger=program_ctx.studio_worker_debug(program,args._source_location)
+        end
+        if debugger then tail=tail:sub(1,-2)..",debugger="..native_worker_lua_literal(debugger).."}" end
         payload="{vars="..snapshot..tail
         if #payload > 4194304 then
             return false, "Native Worker Error: worker payload exceeds 4 MiB"
         end
         local task, err = native_worker_launch(ctx, name, "script",
-                                               {payload = payload})
+                                               {payload = payload,debug_sites=debug_sites})
         if not task then return false, err end
         task.metrics.capture_ms=math.max(0,(task.started_ms or capture_started)-capture_started)
         task.metrics.launch_ms=native_worker_now_ms()-command_started
@@ -17816,6 +21239,7 @@ engine["worker"] = function(ctx, state, args)
             return false, written.msg
         end
         task.output = output
+        register_command_reference(program_ctx,output,"worker",name,task)
         return true
     end
     if action == "start" then
@@ -17899,7 +21323,7 @@ engine["worker"] = function(ctx, state, args)
         task.started_ms=command_started
         return true
     elseif action == "read" then
-        local target = safe_trim(tostring(args[3] or ""))
+        local target = destination or safe_trim(tostring(args[3] or ""))
         if target == "" then
             return false, "Native Worker Error: read needs a table variable"
         end
@@ -17914,7 +21338,7 @@ engine["worker"] = function(ctx, state, args)
         if is_fatal(written) then return false, written.msg end
         return true
     elseif action == "cancel" or action == "release" then
-        if name == "all" then
+        if not identity and name == "all" then
             if action == "release" then
                 for _, task in pairs(program_ctx.native_workers or {}) do
                     task.discard = true
@@ -18530,7 +21954,7 @@ engine["run"] = function(src, state, args)
     if type(target_label) == "string" and target_label:match("^%s*%{[%s%S]*%}%s*$") then
         local block_code = target_label:match("^%s*(%b{})%s*$")
         local inner_code = block_code:sub(2, -2)
-        local sub_queue, sub_labels = compile_block_text(src, inner_code, run_ctx)
+        local sub_queue, sub_labels = compile_block_text(src, inner_code, run_ctx,nil,args._task_origin)
 
         interrupt_thread = build_thread_task(src, {
             queue = sub_queue,
@@ -18654,7 +22078,19 @@ engine["stop"] = function(src, state, args)
         if src.tcp_connections then TCP.close_all(src) end
         if src.input_preview_menu_blocked or src.input_projector_controls then input_preview_menu_release(src) end
         if src.native_workers then native_worker_cancel_all(src) end
-        for _,world in pairs(world3d_worlds or {}) do world3d_cancel_builds(world) end
+        for _,world in pairs(world3d_worlds or {}) do
+            world3d_cancel_builds(world)
+            local changed=false
+            for _,object in pairs(world.objects or {}) do
+                if object.gpu_particles and object.gpu_particles.started then
+                    object.gpu_particles.started=nil;changed=true
+                end
+            end
+            for _,model in pairs(world.animations or {}) do
+                if model.playback then model.playback.playing=false end
+            end
+            if changed then world.version=world.version+1 end
+        end
         for _, task in ipairs(src.async_tasks or {}) do
             task.cancelled = true
             if task.type == "LIFETIME" then
@@ -18997,6 +22433,48 @@ engine["foreground"] = function(src, state, args)
     return true
 end
 engine["add_color"] = engine["foreground"]
+function sound_spatial_values(ctx,raw)
+    local spec=raw
+    if type(raw)=="string" then
+        spec=raw:sub(1,1)=="{" and parse_table_literal(ctx,raw) or resolve_path(ctx,raw)
+    end
+    if type(spec)~="table" or is_fatal(spec) then return nil,"Expected a spatial position record" end
+    local function finite(value,default)
+        if value==nil then return default end
+        if type(value)=="number" and value==value and math.abs(value)<=1e12 then return value end
+    end
+    local x,y,z=finite(spec.x,0),finite(spec.y,0),finite(spec.z,0)
+    local reach,near=finite(spec.range,30),finite(spec.near,0)
+    if not x or not y or not z or not reach or not near or reach<=0 or near<0 or near>=reach then
+        return nil,"Use finite coordinates and 0 <= near < range"
+    end
+    if spec.source then
+        if type(spec.source)~="string" then return nil,"source must be an object name" end
+        local world=world3d_worlds[ctx.world3d_selected]
+        local group=world and world.imports and world.imports[spec.source]
+        local object=world and (world.objects[spec.source] or group and world.objects[group[1]])
+        if not object then return 0,0 end
+        local listener=world.camera
+        if spec.listener then
+            if type(spec.listener)~="string" then return nil,"listener must be an object name" end
+            listener=world.objects[spec.listener]
+            if not listener then return 0,0 end
+        end
+        x,y,z=object.x-listener.x,object.y-listener.y,object.z-listener.z
+        local right=WORLD3D_VISUAL.axes(listener)
+        local lateral=x*right[1]+y*right[2]+z*right[3]
+        local distance=math.sqrt(x*x+y*y+z*z)
+        return 1-math.max(0,math.min(1,(distance-near)/(reach-near))),distance>0 and lateral/distance or 0
+    end
+    local distance=math.sqrt(x*x+y*y+z*z)
+    return 1-math.max(0,math.min(1,(distance-near)/(reach-near))),distance>0 and x/distance or 0
+end
+
+function sound_apply_volume(source,record,volume)
+    if record then record.base_volume=volume end
+    obslua.obs_source_set_volume(source,volume*(record and record.spatial_gain or 1))
+end
+
 -- Only sources created by this program are owned; existing user sources are never replaced.
 function engine_sound_clear(ctx,name)
     local owner=ctx.native_worker_program or ctx
@@ -19014,18 +22492,21 @@ function engine_sound_clear(ctx,name)
 end
 engine["sound"] = function(src, state, args)
     if args[1]=="create" then
-        local fields,err=packed_fields(args,"create",{"name","file","volume","monitor"})
+        local fields,err=packed_fields(args,"create",{"name","file","volume","monitor","loop"})
         if not fields then return false,"Sound Error: "..err end
         local name=fields.name and resolve_media_arg(src,fields.name)
         local path=fields.file and resolve_path(src,fields.file)
         local volume=fields.volume and resolve_path(src,fields.volume) or 0.5
         local monitor=false
         if fields.monitor then monitor=resolve_path(src,fields.monitor) end
+        local loop=false
+        if fields.loop then loop=resolve_path(src,fields.loop) end
         if type(name)~="string" or name=="" or type(path)~="string" or path=="" then
             return false,"Sound Error: Expected name and a quoted file path"
         end
         if type(volume)~="number" or volume~=volume or volume<0 or volume>1 then return false,"Sound Error: volume must be 0 to 1" end
         if monitor~=true and monitor~=false and monitor~=0 and monitor~=1 then return false,"Sound Error: monitor must be true or false" end
+        if loop~=true and loop~=false and loop~=0 and loop~=1 then return false,"Sound Error: loop must be true or false" end
         if not path:match("^%a:[/\\]") and not path:match("^[/\\]") then path=(src.program_directory or script_path())..path end
         local file=io.open(path,"rb")
         if not file then return false,"Sound Error: Cannot open audio file '"..path.."'" end
@@ -19048,9 +22529,20 @@ engine["sound"] = function(src, state, args)
             end
             if record then
                 obslua.obs_source_release(existing)
-                obslua.obs_source_set_volume(record.source,volume)
+                if fields.loop then
+                    if not record.created then return false,"Sound Error: Loop settings belong to the existing OBS media source" end
+                    local update=obslua.obs_source_get_settings(record.source)
+                    obslua.obs_data_set_bool(update,"looping",loop==true or loop==1)
+                    obslua.obs_source_update(record.source,update)
+                    obslua.obs_data_release(update)
+                end
+                sound_apply_volume(record.source,record,volume)
                 obslua.obs_source_set_monitoring_type(record.source,(monitor==true or monitor==1) and obslua.OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT or obslua.OBS_MONITORING_TYPE_NONE)
                 return true
+            end
+            if fields.loop then
+                obslua.obs_source_release(existing)
+                return false,"Sound Error: Loop settings belong to the existing OBS media source"
             end
         elseif record then
             return false,"Sound Error: The owned sound '"..name.."' was removed; delete it before recreating it"
@@ -19065,7 +22557,7 @@ engine["sound"] = function(src, state, args)
         local settings=obslua.obs_data_create()
         obslua.obs_data_set_string(settings,"local_file",path)
         obslua.obs_data_set_bool(settings,"is_local_file",true)
-        obslua.obs_data_set_bool(settings,"looping",false)
+        obslua.obs_data_set_bool(settings,"looping",loop==true or loop==1)
         obslua.obs_data_set_bool(settings,"restart_on_activate",false)
         local source=existing or obslua.obs_source_create("ffmpeg_source",name,settings,nil)
         obslua.obs_data_release(settings)
@@ -19077,8 +22569,8 @@ engine["sound"] = function(src, state, args)
         if not item then obslua.obs_source_release(source);return false,"Sound Error: Could not add sound to scene" end
         obslua.obs_sceneitem_addref(item)
         owner.owned_sounds=owner.owned_sounds or {}
-        owner.owned_sounds[name]={source=source,item=item,remove_item=remove_item,
-            previous_volume=existing and obslua.obs_source_get_volume(source) or nil,
+        owner.owned_sounds[name]={source=source,item=item,remove_item=remove_item,created=not existing,
+            base_volume=volume,previous_volume=existing and obslua.obs_source_get_volume(source) or nil,
             previous_monitor=existing and obslua.obs_source_get_monitoring_type(source) or nil}
         obslua.obs_source_set_volume(source,volume)
         obslua.obs_source_set_monitoring_type(source,(monitor==true or monitor==1) and obslua.OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT or obslua.OBS_MONITORING_TYPE_NONE)
@@ -19114,8 +22606,45 @@ engine["sound"] = function(src, state, args)
         obslua.obs_source_media_play_pause(source, true)
         obslua.obs_source_release(source)
         return true
+    elseif action == "resume" then
+        obslua.obs_source_media_play_pause(source, false)
+        obslua.obs_source_release(source)
+        return true
+    elseif action == "loop" then
+        local owner=src.native_worker_program or src
+        local owned=owner.owned_sounds and owner.owned_sounds[target_name]
+        local value=resolve_path(src,args[3] or "")
+        if not owned or not owned.created or (value~=true and value~=false and value~=0 and value~=1) then
+            obslua.obs_source_release(source)
+            return false,"Sound Error: loop needs an engine-created sound and a boolean value"
+        end
+        local settings=obslua.obs_source_get_settings(source)
+        obslua.obs_data_set_bool(settings,"looping",value==true or value==1)
+        obslua.obs_source_update(source,settings)
+        obslua.obs_data_release(settings)
+        obslua.obs_source_release(source)
+        return true
     elseif action == "stop" then
         obslua.obs_source_media_stop(source)
+        obslua.obs_source_release(source)
+        return true
+    end
+    local owner=src.native_worker_program or src
+    local record=owner.owned_sounds and owner.owned_sounds[target_name]
+    if action=="spatial" then
+        local gain,pan=sound_spatial_values(src,args[3])
+        if not gain or not record or not record.created or not obslua.obs_source_set_balance_value then
+            obslua.obs_source_release(source)
+            return false,"Sound Error: "..(not gain and pan or "spatial needs an owned sound and stereo balance support")
+        end
+        if gain~=record.spatial_gain then
+            record.spatial_gain=gain
+            obslua.obs_source_set_volume(source,record.base_volume*gain)
+        end
+        if pan~=record.spatial_pan then
+            record.spatial_pan=pan
+            obslua.obs_source_set_balance_value(source,(1+pan)*.5)
+        end
         obslua.obs_source_release(source)
         return true
     end
@@ -19123,7 +22652,7 @@ engine["sound"] = function(src, state, args)
     local raw_time = resolve_path(src, args[4]) or args[4]
     if raw_time == nil or raw_time == "" then
         if action == "volume" then
-            obslua.obs_source_set_volume(source, target_val)
+            sound_apply_volume(source,record,target_val)
         end
         obslua.obs_source_release(source)
         return true
@@ -19137,7 +22666,7 @@ engine["sound"] = function(src, state, args)
         state.target_val = target_val
 
         if action == "volume" then
-            state.start_val = obslua.obs_source_get_volume(source)
+            state.start_val = record and record.base_volume or obslua.obs_source_get_volume(source)
         else
             state.start_val = 0
         end
@@ -19148,7 +22677,7 @@ engine["sound"] = function(src, state, args)
     local progress = math.min(state.elapsed / state.duration, 1.0)
     local current_val = state.start_val + ((state.target_val - state.start_val) * progress)
     if action == "volume" then
-        obslua.obs_source_set_volume(source, current_val)
+        sound_apply_volume(source,record,current_val)
     end
     obslua.obs_source_release(source)
     if progress >= 1.0 then
@@ -20692,6 +24221,9 @@ function setup(settings)
         local run = ui.button("run_code", "Execute", function()
             run_code(src, settings)
         end)
+        ui.button("check_code", "Check Script", function()
+            check_selected_program(settings)
+        end)
         local function init_show(value)
             if value == "text" then
                 text.show();
@@ -20763,6 +24295,93 @@ function engine_super_compile(args)
     local action=safe_trim(tostring(args[1] or '')):lower()
     action=({change='on_scene_change',focus='on_focus_loss',error='on_error'})[action] or action
     local value=safe_trim(tostring(args[2] or '')):lower()
+    local function invalid(message)
+        message='Super Command Error: '..message
+        return function() return false,message end,message
+    end
+    if action=='run' then
+        local file=tostring(args[2] or ''):match('^%s*file%s*:%s*(.+)$')
+        if not file then return invalid('Expected !!engine | run | file:"program.txt"') end
+        local handlers,failed,seen={},nil,{}
+        local index=3
+        while index<=#args do
+            local kind=safe_trim(args[index]):lower()
+            local condition
+            if kind=='changed' then
+                condition=safe_trim(args[index+1] or '')
+                if condition=='' then return invalid('changed needs a condition and { ... }') end
+                index=index+1
+            elseif kind~='failed' and kind~='ready' and kind~='finished' then
+                return invalid('Expected changed, failed, ready, or finished after file:')
+            elseif seen[kind] then
+                return invalid('Only one '..kind..' handler is allowed per run')
+            end
+            seen[kind]=true
+            local body=safe_trim(args[index+1] or '')
+            if not body:match('^%b{}$') then return invalid(kind..' needs a { ... } body') end
+            local handler=condition and {kind,condition,body} or {kind,body}
+            if kind=='failed' then
+                handler._ui_parent=args._ui_parent
+                failed=handler
+            else handlers[#handlers+1]=handler end
+            index=index+2
+        end
+        return function(ctx)
+            local owner=ctx.native_worker_program or ctx
+            if not owner.settings or not owner.scene_current_id then
+                return false,'Super Command Error: Execute the program in an active OBS scene first'
+            end
+            local path,why=resolve_command_text(ctx,file)
+            local ok,prepared,problem
+            if path and path~="" then ok,prepared,problem=pcall(prepare_program_handoff,owner,path,handlers,args._source_line,args._source_command)
+            else problem=why or "Missing program path" end
+            if not ok or not prepared then
+                local message=redact_network_credentials(tostring(problem or prepared))
+                obslua.script_log(obslua.LOG_WARNING,"[4IM3-SCRIPT] Cannot run program: "..message)
+                if failed then
+                    local compiled,code,problem=pcall(INPUT_EVENTS.compile,owner,failed,
+                        args._source_line,args._source_command,'engine_run')
+                    if compiled and code then
+                        local registered,binding=INPUT_EVENTS.register(owner,{_input_handler=code},'engine_run')
+                        if not registered then return false,binding end
+                        binding.scope=ctx.active_scope
+                        binding.fired=true
+                        INPUT_EVENTS.emit(binding,{kind='failed',file=path or '',error=message})
+                    else
+                        obslua.script_log(obslua.LOG_WARNING,"[4IM3-SCRIPT] Cannot install failed handler: "..
+                            redact_network_credentials(tostring(problem or code)))
+                    end
+                end
+                return true
+            end
+            owner.engine_pending_program=prepared
+            owner.engine_control_pending='run'
+            return true
+        end
+    end
+    if action=='ready' or action=='finished' then
+        local result
+        if action=='finished' and #args==2 then
+            result=tostring(args[2]):match('^%s*result%s*:%s*(.+)$')
+        end
+        if #args~=1 and not result then return invalid(action=='ready' and 'ready takes no arguments' or 'Expected finished | result:value') end
+        return function(ctx)
+            local owner=ctx.native_worker_program or ctx
+            local value
+            if result then
+                if result:match('^%b{}$') or result:match('^%b[]$') then value=parse_table_literal(ctx,result)
+                else value=evaluate_math(ctx,result) end
+                if is_fatal(value) then return false,value.msg end
+            end
+            for _,binding in pairs(owner.input_handlers or {}) do
+                if binding.code.family=='engine_run' and binding.code.kind==action and not binding.fired then
+                    binding.fired=true
+                    INPUT_EVENTS.emit(binding,{kind=action,file=owner.program_file,result=value})
+                end
+            end
+            return true
+        end
+    end
     if action=='preload' then
         if value=='clear' and #args==2 then return function(ctx) return engine_preload_models(ctx,{},'clear') end end
         if (value=='model' or value=='models' or value=='reload' or value=='release') and #args>=3 then
@@ -20772,23 +24391,20 @@ function engine_super_compile(args)
         return function() return false,'Super Command Error: Expected !!engine | preload | models/reload/release | "path" [| "path" ...], or preload | clear' end
     end
     local valid=false;local budget
-    if action=='restart' or action=='stop' then valid=#args==1
+    if action=='restart' or action=='stop' or action=='quit' then valid=#args==1
     elseif #args==2 then
         if action=='on_scene_change' then valid=({pause=true,reset=true,clear=true,refresh=true,continue=true,stop=true})[value]
         elseif action=='on_focus_loss' then valid=value=='pause' or value=='continue'
         elseif action=='on_error' then valid=value=='reset' or value=='clear' or value=='stop'
         elseif action=='diagnostics' then valid=value=='on' or value=='off'
         elseif action=='budget' then
-            local amount,unit=value:match('^([%d%.]+)%s*(%a*)$')
-            if amount and (unit=='' or unit=='ms' or unit=='s') then
-                budget=tonumber(amount)
-                if budget and unit=='s' then budget=budget*1000 end
-            end
+            budget=explicit_time_value(value,1)
+            if budget==nil and value:match('^[%d%.]+$') then budget=tonumber(value) end
             valid=type(budget)=='number' and budget==budget and budget>=1 and budget<=20
         end
     end
     if not valid then
-        return function() return false,'Super Command Error: Expected !!engine | on_scene_change | pause/reset/continue/stop; on_focus_loss | pause/continue; on_error | reset/stop; budget | 1ms..20ms; diagnostics | on/off; restart; or stop' end
+        return function() return false,'Super Command Error: Expected !!engine | on_scene_change | pause/reset/continue/stop; on_focus_loss | pause/continue; on_error | reset/stop; budget | 1ms..20ms; diagnostics | on/off; restart; stop; or quit' end
     end
     return function(ctx)
         local owner=ctx.native_worker_program or ctx
@@ -20804,7 +24420,7 @@ function engine_super_compile(args)
         elseif action=='restart' then
             if not owner.settings or type(owner.settings.str)~='function' or not owner.scene_current_id then return false,'Super Command Error: No executed program in an active scene to restart' end
             owner.engine_control_pending='restart'
-        else owner.engine_control_pending='stop' end
+        else owner.engine_control_pending=action end
         return true
     end
 end
@@ -20814,13 +24430,17 @@ function engine_diagnostics_record(ctx,func,queue,index,task,started,ok,result,e
     local command=redact_network_credentials(queue and queue._command_map and queue._command_map[index] or
         type(task)=='table' and task.cmd and '!'..task.cmd or '(internal command)')
     local line=queue and queue._line_map and queue._line_map[index] or index or 0
-    local key=(task and 'task:' or 'main:')..tostring(line)..':'..command
+    local file=queue and queue._file_map and queue._file_map[index] or ctx.program_file or '<script>'
+    local key=(task and 'task:' or 'main:')..file..':'..tostring(line)..':'..command
     local row=data.records[key]
     if not row then
-        row={command=command,line=line,calls=0,total_ms=0,max_ms=0,main_calls=0,task_calls=0,errors=0}
+        row={command=command,file=file,line=line,calls=0,total_ms=0,max_ms=0,main_calls=0,task_calls=0,errors=0}
         data.records[key]=row
     end
     local elapsed=math.max(0,engine_tick_now_ms()-started)
+    if elapsed>(ctx.tick_slowest_command_ms or 0) then
+        ctx.tick_slowest_command_ms,ctx.tick_slowest_command=elapsed,row
+    end
     row.calls=row.calls+1;row.total_ms=row.total_ms+elapsed;row.max_ms=math.max(row.max_ms,elapsed)
     row[task and 'task_calls' or 'main_calls']=row[task and 'task_calls' or 'main_calls']+1
     if not ok or result==false and type(err)=='string' then row.errors=row.errors+1 end
@@ -20844,12 +24464,20 @@ function engine_controls_boundary(ctx)
     local action=ctx.engine_control_pending
     if not action then return true end
     ctx.engine_control_pending=nil
+    if action=='quit' and ctx.standalone then
+        ctx.standalone_quit=true
+        ctx.isInitialized=false
+        return false
+    end
     if action=='stop' then engine['stop'](ctx,{}, {'all'});ctx.isInitialized=false;ctx.engine_scene_interrupted=nil;return false end
+    local prepared=ctx.engine_pending_program
+    ctx.engine_pending_program=nil
     local settings,scene=ctx.engine_base_settings or ctx.settings,ctx.scene_current_id
     local screen=ctx.program_screen or ctx.active_scope and ctx.active_scope.screen
     local mode,file,entry=ctx.program_output,ctx.program_file,ctx.program_entry_code
     engine_scene_clear(ctx)
-    if action=='restart' then
+    if action=='restart' or action=='run' then
+        if action=='run' then mode,file,entry='file',prepared.program_file,prepared.entry end
         local proxy=setmetatable({str=function(key,...)
             if select('#',...)==0 then
                 if key=='output' then return mode end
@@ -20858,9 +24486,9 @@ function engine_controls_boundary(ctx)
             end
             return settings.str(key,...)
         end},{__index=settings})
-        local ok,why=pcall(run_code,ctx,proxy,scene,screen)
+        local ok,why=pcall(run_code,ctx,proxy,scene,screen,action=="run" and prepared or nil)
         if not ok then
-            generate_stack_trace(ctx,'Engine Restart',ctx.queue,ctx.labels,ctx.call_stack,
+            generate_stack_trace(ctx,action=='run' and 'Engine Run' or 'Engine Restart',ctx.queue,ctx.labels,ctx.call_stack,
                 ctx.current_idx,ctx.context_id,why)
             engine_scene_clear(ctx)
             ctx.engine_control_pending=nil
@@ -21035,82 +24663,12 @@ function engine_scene_gate(ctx,now)
     ctx.scene_pause_at=nil;ctx.scene_pause_cpu=nil
     return true,true
 end
--- [[ RUN CODE ]]
-function run_code(src, settings, restart_scene_id, restart_screen)
-    if runtime_tools then runtime_tools.reset(src) end
-    if not src or not settings then
-        return error("4IM3-SCRIPT: Something wrong happened, please try again")
-    end
-    if not settings then
-        settings = src.settings
-    end
-    local menu_ok, menu_err = input_preview_menu_release(src)
-    if not menu_ok then
-        obslua.script_log(obslua.LOG_ERROR,
-            "[4IM3-SCRIPT] Cannot restart: " .. tostring(menu_err))
-        return
-    end
-    INPUT_EVENTS.clear(src)
-    src.input_actions=nil
-    if engine_sound_clear then engine_sound_clear(src) end
-    if ENGINE_UI then ENGINE_UI.clear(src) end
-    input_host.clear_pending(src)
-    if src.native_workers then native_worker_cancel_all(src) end
-    local raw_code = ""
-    if src.tcp_connections then TCP.close_all(src) end
-    local output_type = settings.str("output")
-    set_program_location(src, output_type, output_type == "file" and settings.str("file") or nil)
-    local file_id = "global"
-    if output_type == "text" then
-        raw_code = settings.str("text")
-    elseif output_type == "input" then
-        raw_code = settings.str("input")
-    elseif output_type == "file" then
-
-        local file_path = src.program_file or settings.str("file")
-        file_id = script_path() .. "_" .. file_path
-        local file = io.open(file_path, "r")
-        if file then
-            raw_code = file:read("*all");
-            file:close()
-        end
-    end
-    if not restart_scene_id then src.engine_base_settings=settings end
-    src.settings = settings
-    src.program_entry_code=raw_code
-    src.tick_budget_ms = math.max(1, math.min(20, tonumber(settings.int("tick_budget_ms")) or 6))
-    src.no_yield_ops = 0
-    src.no_yield_budget_ticks = 0
-    src.async_resume_index = nil
-    src.async_resume_task = nil
-    src.current_task = nil
-    src.scene_change_policy=nil
-    src.engine_focus_policy=nil;src.engine_on_error=nil;src.engine_control_pending=nil
-    src.engine_scene_interrupted=nil
-    src.engine_diagnostics_enabled=nil;src.engine_diagnostics=nil
-    src.model_preloads=nil
-    if restart_scene_id then
-        src.program_scene_id=restart_scene_id;src.scene_current_id=restart_scene_id
-        src.scene_pause_at=nil;src.scene_pause_cpu=nil;src.scene_pause_releases=nil
-    elseif engine_scene_bind then engine_scene_bind(src) end
-    src.for_frames = {}
-    src.run_depth = 0
-    src.tick_deadline_ms = nil
-    src.next_budget_warning_ms = nil
-    src.file_id = file_id:gsub("[^%w_]", "_")
-    all_source_clones = {}
-    obs.register:remove_all()
-    if auto_cleanup then
-        for i=#auto_cleanup,1,-1 do
-            local item=auto_cleanup[i]
-            if item and item.data then
-                local ok,removed=pcall(item.remove)
-                if not ok or removed==false then
-                    obslua.script_log(obslua.LOG_WARNING,'[4IM3-SCRIPT] Clone cleanup failed: '..tostring(removed))
-                else forget_clone(item) end
-            else forget_clone(item) end
-        end
-    end
+function engine_decrement_field(text,index)
+    local prefix=text:sub(1,index-1):match('[^\r\n]*$') or ''
+    return prefix:match('|%s*$') and not prefix:match('|%+|%s*$') and
+        text:sub(index+2):match('^%s*|')~=nil
+end
+function program_source_without_comments(raw_code)
     local function strip_comments_preserve_strings(line)
         local out = {}
         local i = 1
@@ -21145,7 +24703,7 @@ function run_code(src, settings, restart_scene_id, restart_screen)
 
                 elseif ch == "-" and next_ch == "-" then
                     local char_after = line:sub(i + 2, i + 2)
-                    local is_decrement_syntax = char_after:match("[%d%._%a%(]") ~= nil
+                    local is_decrement_syntax = char_after:match("[%d%._%a%(]") ~= nil or engine_decrement_field(line,i)
 
                     if is_decrement_syntax then
                         table.insert(out, "-")
@@ -21167,7 +24725,89 @@ function run_code(src, settings, restart_scene_id, restart_screen)
     for line in raw_code:gmatch("([^\r\n]*)\r?\n?") do
         table.insert(clean_lines, strip_comments_preserve_strings(line))
     end
-    local code = table.concat(clean_lines, "\n")
+    return table.concat(clean_lines, "\n")
+end
+
+-- [[ RUN CODE ]]
+function run_code(src, settings, restart_scene_id, restart_screen, prepared)
+    if runtime_tools then runtime_tools.reset(src) end
+    if not src or not settings then
+        return error("4IM3-SCRIPT: Something wrong happened, please try again")
+    end
+    if not settings then
+        settings = src.settings
+    end
+    local menu_ok, menu_err = input_preview_menu_release(src)
+    if not menu_ok then
+        obslua.script_log(obslua.LOG_ERROR,
+            "[4IM3-SCRIPT] Cannot restart: " .. tostring(menu_err))
+        return
+    end
+    INPUT_EVENTS.clear(src)
+    src.input_actions=nil
+    if engine_sound_clear then engine_sound_clear(src) end
+    if ENGINE_UI then ENGINE_UI.clear(src) end
+    input_host.clear_pending(src)
+    if src.native_workers then native_worker_cancel_all(src) end
+    local raw_code = ""
+    if src.tcp_connections then TCP.close_all(src) end
+    local output_type = settings.str("output")
+    set_program_location(src, output_type, output_type == "file" and settings.str("file") or nil)
+    local file_id = "global"
+    if prepared then
+        raw_code=prepared.entry
+        file_id=script_path().."_"..src.program_file
+    elseif output_type == "text" then
+        raw_code = settings.str("text")
+    elseif output_type == "input" then
+        raw_code = settings.str("input")
+    elseif output_type == "file" then
+
+        local file_path = src.program_file or settings.str("file")
+        file_id = script_path() .. "_" .. file_path
+        local file = io.open(file_path, "r")
+        if file then
+            raw_code = file:read("*all");
+            file:close()
+        end
+    end
+    if not restart_scene_id then src.engine_base_settings=settings end
+    src.settings = settings
+    src.program_entry_code=raw_code
+    src.tick_budget_ms = math.max(1, math.min(20, tonumber(settings.int("tick_budget_ms")) or 6))
+    src.no_yield_ops = 0
+    src.no_yield_budget_ticks = 0
+    src.async_resume_index = nil
+    src.async_resume_task = nil
+    src.current_task = nil
+    src.scene_change_policy=nil
+    src.engine_focus_policy=nil;src.engine_on_error=nil;src.engine_control_pending=nil
+    src.engine_pending_program=nil
+    src.engine_scene_interrupted=nil
+    src.engine_diagnostics_enabled=nil;src.engine_diagnostics=nil
+    src.model_preloads=nil
+    if restart_scene_id then
+        src.program_scene_id=restart_scene_id;src.scene_current_id=restart_scene_id
+        src.scene_pause_at=nil;src.scene_pause_cpu=nil;src.scene_pause_releases=nil
+    elseif engine_scene_bind then engine_scene_bind(src) end
+    src.for_frames = {}
+    src.run_depth = 0
+    src.tick_deadline_ms = nil
+    src.next_budget_warning_ms = nil
+    src.file_id = file_id:gsub("[^%w_]", "_")
+    all_source_clones = {}
+    obs.register:remove_all()
+    if auto_cleanup then
+        for i=#auto_cleanup,1,-1 do
+            local item=auto_cleanup[i]
+            if item and item.data then
+                local ok,removed=pcall(item.remove)
+                if not ok or removed==false then
+                    obslua.script_log(obslua.LOG_WARNING,'[4IM3-SCRIPT] Clone cleanup failed: '..tostring(removed))
+                else forget_clone(item) end
+            else forget_clone(item) end
+        end
+    end
     release_canvas_buffers(src)
     for name,world in pairs(world3d_worlds) do
         world3d_cancel_builds(world)
@@ -21175,6 +24815,8 @@ function run_code(src, settings, restart_scene_id, restart_screen)
     end
     src.world3d_removed_source = nil
     src.world3d_selected = nil
+    src.world3d_references = nil
+    src.command_references = nil
     src.sprite_states = nil
     src.animation_states = nil
     src.loaded_modules = nil
@@ -21215,16 +24857,115 @@ function run_code(src, settings, restart_scene_id, restart_screen)
     src.call_stack = {}
     src.program_screen={width=src.active_scope.screen.width,height=src.active_scope.screen.height}
 
-    local compiled_queue, compiled_labels = compile_block_text(src, code, 0)
-    src.queue = compiled_queue
-    src.labels = compiled_labels
+    if prepared then
+        src.queue,src.labels=prepared.queue,prepared.labels
+        src.functions,src.global_registry=prepared.functions,prepared.global_registry
+        src.next_context_id,src.function_contexts=prepared.next_context_id,prepared.function_contexts
+        native_worker_warm_programs(src,src.queue,src.labels)
+        for _,code in ipairs(prepared.handlers or {}) do
+            local ok,why=INPUT_EVENTS.register(src,{_input_handler=code},'engine_run')
+            if not ok then error(why,0) end
+        end
+    else
+        src.queue,src.labels=compile_block_text(src,program_source_without_comments(raw_code),0)
+    end
     -- for k, _ in pairs(src.labels) do
     --     obslua.script_log(obslua.LOG_WARNING, "[DEBUG LABEL KEY] " .. tostring(k))
     -- end
 end
 
-function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
+function check_selected_program(settings)
+    local started=engine_tick_now_ms()
+    local timing={files={},compile_ms=0,validation_ms=0}
+    local mode=settings.str("output")
+    local ok,program,problem=pcall(function()
+        if mode=="file" then
+            local location={}
+            local path=set_program_location(location,"file",settings.str("file"))
+            if not path then return nil,"Select a script file first" end
+            return prepare_program_handoff(location,path,nil,nil,nil,true,timing)
+        end
+        local check={validate_handoff=true,functions={},global_registry={},check_timing=timing}
+        set_program_location(check,mode)
+        check.program_file="<"..tostring(mode)..">"
+        check.queue,check.labels=compile_block_text(check,program_source_without_comments(settings.str(mode) or ""),0)
+        local validation_started=engine_tick_now_ms()
+        check_program_calls(check)
+        timing.validation_ms=engine_tick_now_ms()-validation_started
+        if #check.queue==0 and not next(check.functions) then return nil,"No executable commands" end
+        return check
+    end)
+    local message=program and ok and (#program.queue==0 and
+        "Check Script passed (function definitions only)" or "Check Script passed") or
+        "Check Script failed: "..redact_network_credentials(tostring(problem or program))
+    if ok and program then
+        local total=math.max(0,engine_tick_now_ms()-started)
+        message=message..string.format(" in %.2f ms (compile %.2f ms, validation %.2f ms, setup %.2f ms)",
+            total,timing.compile_ms,timing.validation_ms,
+            math.max(0,total-timing.compile_ms-timing.validation_ms))
+        local busiest_file,busiest_ms
+        for file,ms in pairs(timing.files) do
+            if not busiest_ms or ms>busiest_ms or ms==busiest_ms and file<busiest_file then
+                busiest_file,busiest_ms=file,ms
+            end
+        end
+        if busiest_file then
+            message=message..string.format("\n  Most command compile time: %s (%.2f ms)",busiest_file,busiest_ms)
+        end
+        if timing.slowest then
+            local command=timing.slowest
+            message=message..string.format("\n  Slowest statement: %s:%d (%.2f ms) %s",
+                command.file,command.line,command.ms,command.text)
+        end
+    end
+    obslua.script_log(ok and program and obslua.LOG_INFO or obslua.LOG_WARNING,"[4IM3-SCRIPT] "..message)
+    return ok and program~=nil,message
+end
+
+function prepare_program_handoff(owner,path,handlers,line,command,check_only,timing)
+    path=path:gsub("\\","/")
+    if not path:match("^%a:/") and path:sub(1,1)~="/" then
+        path=(owner.program_directory or "")..path
+    end
+    local file,why=io.open(path,"r")
+    if not file then return nil,"Cannot open '"..path.."': "..tostring(why) end
+    local entry,read_error=file:read("*a")
+    file:close()
+    if not entry then return nil,"Cannot read '"..path.."': "..tostring(read_error) end
+    local prepared={entry=entry,next_context_id=1,context_id=0,functions={},global_registry={},
+        function_contexts={},active_scope={},validate_handoff=true,check_timing=timing}
+    set_program_location(prepared,"file",path)
+    prepared.queue,prepared.labels=compile_block_text(prepared,program_source_without_comments(entry),0)
+    if #prepared.queue==0 and not (check_only and next(prepared.functions)) then
+        return nil,"No executable commands in '"..path.."'"
+    end
+    prepared.handlers={}
+    for _,handler in ipairs(handlers or {}) do
+        local body_index=#handler
+        local args={unpack(handler)}
+        args[body_index]=program_source_without_comments(args[body_index])
+        local code,why=INPUT_EVENTS.compile(prepared,args,line,command,'engine_run')
+        if not code then return nil,why end
+        prepared.handlers[#prepared.handlers+1]=code
+    end
+    local validation_started=timing and engine_tick_now_ms()
+    check_program_calls(prepared)
+    if timing then timing.validation_ms=engine_tick_now_ms()-validation_started end
+    return prepared
+end
+
+function compile_block_text(src, raw_code, ctx_id, initial_ui_parent, origin)
     ctx_id = ctx_id or 0
+    local timing=src.check_timing
+    local compile_started=timing and engine_tick_now_ms()
+    local nested_before=timing and timing.compile_ms
+    local location
+    local function compile_failure(message)
+        if src.validate_handoff then
+            assert(false,(location and location.file..":"..location.line..": " or "")..message)
+        end
+        return function() return false,message end
+    end
     local function_owner=src.function_contexts and
         (src.function_contexts[ctx_id] or src.function_contexts[src.context_id])
     if function_owner then src.function_contexts[ctx_id]=function_owner end
@@ -21237,28 +24978,68 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
     local function include_directory(path)
         return path:match("^(.*[/\\])") or ""
     end
-    local function resolve_includes(raw_text, base, active, depth)
-        if depth > 16 then error("Include Error: More than 16 nested files") end
-        return (raw_text:gsub("!include%s*|%s*([^|]-)%s*|%s*%+%s*|", function(filepath)
-            filepath = safe_trim(filepath)
-            if filepath == "" then error("Include Error: Missing file path") end
-            local full = include_absolute(filepath) and filepath or base .. filepath
-            full = full:gsub("\\", "/")
-            if active[full] then error("Include Error: File includes itself: " .. full) end
-            local f, open_error = io.open(full, "r")
-            if not f then error("Include Error: Cannot open '" .. full .. "': " ..
-                                tostring(open_error)) end
-            local content = f:read("*a") or ""
-            f:close()
-            active[full] = true
-            local expanded = resolve_includes(content, include_directory(full), active, depth + 1)
-            active[full] = nil
-            return expanded
-        end))
+    local locations={}
+    local chunks={}
+    local output_line=1
+    local function append(text,file,line,mapped)
+        chunks[#chunks+1]=text
+        for _ in text:gmatch("[^\n]*\n") do
+            locations[output_line]=locations[output_line] or (mapped and mapped(line)) or {file=file,line=line}
+            output_line,line=output_line+1,line+1
+        end
+        if text:sub(-1)~="\n" and text~="" then
+            locations[output_line]=locations[output_line] or (mapped and mapped(line)) or {file=file,line=line}
+        end
     end
-
+    local function resolve_includes(raw_text,base,active,depth,file,mapped)
+        assert(depth<=16,"Include Error: More than 16 nested files")
+        local cursor,line,scanned=1,1,1
+        local quote,escaped
+        for start,filepath,finish in raw_text:gmatch("()!include%s*|%s*([^|]-)%s*|%s*%+%s*|()") do
+            for i=scanned,start-1 do
+                local char=raw_text:sub(i,i)
+                if quote then
+                    if escaped then escaped=false
+                    elseif char=="\\" then escaped=true
+                    elseif char==quote then quote=nil end
+                elseif char=='"' or char=="'" then quote=char end
+            end
+            scanned=start
+            if not quote then
+                local prefix=raw_text:sub(cursor,start-1)
+                append(prefix,file,line,mapped)
+                local _,lines=prefix:gsub("\n","")
+                line=line+lines
+                filepath=safe_trim(filepath)
+                filepath=filepath:match('^"(.*)"$') or filepath:match("^'(.*)'$") or filepath
+                assert(filepath~="","Include Error: Missing file path")
+                local full=include_absolute(filepath) and filepath or base..filepath
+                full=full:gsub("\\","/")
+                assert(not active[full],"Include Error: File includes itself: "..full)
+                local f,why=io.open(full,"r")
+                local site=mapped and mapped(line) or {file=file,line=line}
+                assert(f,site.file..":"..site.line..": Include Error: Cannot open '"..full.."': "..tostring(why))
+                local content,problem=f:read("*a")
+                f:close()
+                assert(content,site.file..":"..site.line..": Include Error: "..tostring(problem))
+                chunks[#chunks+1]="\n"
+                output_line=output_line+1
+                active[full]=true
+                resolve_includes(program_source_without_comments and program_source_without_comments(content) or content,include_directory(full),active,depth+1,full)
+                active[full]=nil
+                chunks[#chunks+1]="\n"
+                output_line=output_line+1
+                local _,include_lines=raw_text:sub(start,finish-1):gsub("\n","")
+                line=line+include_lines
+                cursor=finish
+                scanned=finish
+            end
+        end
+        append(raw_text:sub(cursor),file,line,mapped)
+    end
     local include_root=src.program_directory or (type(script_path)=="function" and script_path() or "")
-    raw_code = resolve_includes(raw_code or "", include_root, {}, 0)
+    resolve_includes(raw_code or "",include_root,{},0,src.program_file or "<script>",origin)
+    raw_code=table.concat(chunks)
     -- A full-line comment must not become part of the next command when
     -- smart_split joins lines up to the next |+| terminator.
     raw_code = raw_code:gsub("[^\r\n]+", function(line)
@@ -21284,7 +25065,8 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
             elseif char=='"' or char=="'" then
                 quote=char;masked[index]=" "
             elseif char=="-" and raw_code:sub(index,index+1)=="--" and
-                   not raw_code:sub(index+2,index+2):match("[%d%._%a%(]") then
+                   not raw_code:sub(index+2,index+2):match("[%d%._%a%(]") and
+                   not (engine_decrement_field and engine_decrement_field(raw_code,index)) then
                 comment=true;masked[index]=" "
             else masked[index]=char end
         end
@@ -21296,7 +25078,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                 local _,lines=raw_code:sub(1,at-1):gsub("\n","")
                 local message="Function Error: Global labels are not allowed inside function '"..
                     function_owner.."': "..label.." (body line "..(lines+1)..")"
-                local queue={function() return false,message end}
+                local queue={compile_failure(message)}
                 queue._line_map={[1]=lines+1}
                 queue._command_map={[1]="!label | "..label}
                 queue._function_label_error={owner=function_owner,label=label,line=lines+1}
@@ -21308,6 +25090,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
 
     local queue = {}
     queue._line_map = {}
+    queue._file_map = {}
     queue._command_map = {}
     queue._worker_steps = {}
     local labels = {}
@@ -21377,14 +25160,14 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
     -- Expand inline control blocks into ordinary queued commands and private
     -- labels. The OBS tick loop charges every body command against its budget.
     local for_number, if_number = 0, 0
-    local function expand_control_blocks(input,ui_parent)
+    local function expand_control_blocks(input,ui_parent,view)
         local output = {}
-        local function emit(value, line,parent)
-            output[#output + 1] = {text = value, line = line,ui_parent=parent or ui_parent}
+        local function emit(value, line,parent,display)
+            output[#output + 1] = {text = value, line = line,ui_parent=parent or ui_parent,display=display}
         end
-        local function emit_body(body, line,child_parent)
-            for _, nested in ipairs(expand_control_blocks(smart_split(body:sub(2, -2)),child_parent or ui_parent)) do
-                emit(nested.text, (line or 1) + (nested.line or 1) - 1,nested.ui_parent)
+        local function emit_body(body, line,child_parent,child_view)
+            for _, nested in ipairs(expand_control_blocks(smart_split(body:sub(2, -2)),child_parent or ui_parent,child_view or view)) do
+                emit(nested.text, (line or 1) + (nested.line or 1) - 1,nested.ui_parent,nested.display)
             end
         end
         local function inline_else_body(text)
@@ -21405,7 +25188,116 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
             local step_obj = input[index]
             local step_text = safe_trim(step_obj.text or "")
             local replaced = false
-            if step_text:match('^!ui%s*|') then
+            if ENGINE_VIEW and (view or step_text:match('^!view[%s|{]')) then
+                local text=step_text:gsub('^!view%s*(%b{})%s*$', '!view | %1')
+                local parts=split_command_args_safe(text:sub(2))
+                -- A constructor with its own body also works as !view | box | ... .
+                if parts and safe_trim(parts[1] or '')=='view' and ENGINE_VIEW.constructors[safe_trim(parts[2] or '')] and
+                   safe_trim(parts[#parts] or ''):match('^%b{}$') then
+                    local nested={};for i=2,#parts do nested[#nested+1]=parts[i] end
+                    parts={'view','{ !'..table.concat(nested,' | ')..' |+| }'}
+                    text='!'..table.concat(parts,' | ')
+                    step_text=text
+                end
+                local command=parts and safe_trim(parts[1] or '')
+                local body=parts and safe_trim(parts[#parts] or '')
+                local has_body=body and body:match('^%b{}$')
+                local function fresh()
+                    ENGINE_VIEW.serial=ENGINE_VIEW.serial+1
+                    return '__view_'..ENGINE_VIEW.serial
+                end
+                local function hidden(name)
+                    emit('!var | local '..name..' | 0',step_obj.line)
+                end
+                local function internal(values)
+                    emit('!__view | '..table.concat(values,' | '),step_obj.line,nil,step_text)
+                end
+                local function children(selected)
+                    local at=step_text:find(body,1,true) or 1
+                    local _,lines=step_text:sub(1,at-1):gsub('\n','')
+                    emit_body(body,(step_obj.line or 1)+lines,nil,selected)
+                end
+                local function unpack_arguments(first)
+                    local values,destination={}
+                    local last=#parts-(has_body and 1 or 0)
+                    local i=first
+                    while i<=last do
+                        if parts[i]=='->' then
+                            if i~=last-1 or not valid_result_destination(parts[i+1]) then
+                                error('View Error: Expected -> | variable before the body')
+                            end
+                            destination=parts[i+1];break
+                        end
+                        values[#values+1]=parts[i];i=i+1
+                    end
+                    return values,destination
+                end
+                if command=='view' and has_body then
+                    local values,destination=unpack_arguments(2)
+                    local action='current'
+                    if values[1]=='create' or values[1]=='use' then action=table.remove(values,1)
+                    elseif values[1] and not values[1]:find(':',1,true) then values[1]='name:'..values[1];action='use'
+                    elseif #values>0 then action='use' end
+                    local world=destination or fresh();hidden(world)
+                    local call={'world',world,action};for _,value in ipairs(values) do call[#call+1]=value end
+                    internal(call);children({world=world});replaced=true
+                elseif view and command=='part' and view.target then
+                    local values,destination=unpack_arguments(2)
+                    local name=#values==1 and values[1]:match('^%s*name%s*:%s*(.+)$')
+                    if not name then error('View Error: A part needs name:') end
+                    local target=destination or fresh();hidden(target)
+                    internal({'select',target,view.world,name,'object',view.target})
+                    if has_body then children({world=view.world,target=target}) end
+                    replaced=true
+                elseif view and command and (command:sub(1,1)=='#' or
+                       has_body and not engine[command] and command~='fn' and not ENGINE_VIEW.constructors[command] and
+                       not ({camera=true,material=true,animation=true,position=true,rotation=true,dimensions=true,
+                             background=true,environment=true})[command]) then
+                    local values,destination=unpack_arguments(2)
+                    local wanted='-'
+                    for _,value in ipairs(values) do
+                        local kind=value:match('^%s*kind%s*:%s*([%w_]+)%s*$')
+                        if not kind then error('View Error: Selection accepts kind: and -> only') end
+                        wanted=kind
+                    end
+                    local target=destination or fresh();hidden(target)
+                    local selector=command:sub(1,1)=='#' and string.format('%q',command:sub(2)) or command
+                    internal({'select',target,view.world,selector,wanted})
+                    if has_body then children({world=view.world,target=target}) end
+                    replaced=true
+                elseif view and command and (ENGINE_VIEW.constructors[command] or command=='camera') and not view.target then
+                    local values,destination=unpack_arguments(2)
+                    local target=destination or (has_body and fresh()) or '-'
+                    if target~='-' then hidden(target) end
+                    local call={'create',target,view.world,command}
+                    for _,value in ipairs(values) do call[#call+1]=value end
+                    internal(call)
+                    if has_body then children({world=view.world,target=target}) end
+                    replaced=true
+                elseif view and has_body and (command=='material' or command=='animation' or command=='position' or
+                       command=='rotation' or command=='dimensions' or command=='background' or command=='environment') then
+                    local values={}
+                    for _,property in ipairs(smart_split(body:sub(2,-2))) do
+                        local p=split_command_args_safe(safe_trim(property.text):sub(2))
+                        if not p or #p~=2 or not p[1]:match('^[%a_][%w_]*$') then
+                            error('View Error: Property groups need !property | value entries')
+                        end
+                        values[#values+1]=p[1]..':'..p[2]
+                    end
+                    internal({'call',view.target or '-',view.world,'-',
+                        command=='animation' and 'animate' or command,table.concat(values,',')})
+                    replaced=true
+                elseif view and command and command~='view' and command~='ui' and command~='for' and command~='if' and
+                       command~='else' and (ENGINE_VIEW.properties[command] or world3d_allowed[ENGINE_VIEW.aliases[command] or command] or
+                       ({animation=true,position=true,rotation=true,dimensions=true,material=true,color=true,name=true,parts=true,
+                         scale=true,visible=true})[command]) then
+                    local values,destination=unpack_arguments(2)
+                    local call={'call',view.target or '-',view.world,destination or '-',command=='animation' and 'animate' or command}
+                    for _,value in ipairs(values) do call[#call+1]=value end
+                    internal(call);replaced=true
+                end
+            end
+            if not replaced and step_text:match('^!ui%s*|') then
                 local parts=split_command_args_safe(step_text:sub(2))
                 local action=parts and safe_trim(parts[2] or '')
                 if action=='frame' or action=='box' or ENGINE_UI.containers[action] then
@@ -21599,7 +25491,11 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
     end
     for i, step_obj in ipairs(steps) do
         local step = safe_trim(step_obj.text)
-        local true_line = step_obj.line
+        local statement_started=timing and engine_tick_now_ms()
+        local statement_nested=timing and timing.compile_ms
+        local expanded_line=step_obj.line
+        location=locations[expanded_line]
+        local true_line=location and location.line or expanded_line
 
         for _, range in ipairs(skip_ranges) do
             if range.start == i then
@@ -21608,6 +25504,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                     return "JUMP", end_lbl
                 end)
                 queue._line_map[#queue] = true_line
+                queue._file_map[#queue] = location and location.file
                 queue._command_map[#queue] = "-skip-"
 
                 if not active_skips[range.finish] then
@@ -21625,13 +25522,36 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
             if clean_step:sub(1, 1) == "!" then
                 local parts, split_err = split_command_args_safe(clean_step:sub(2))
                 if not parts then
-                    exe_func = function()
-                        return false, split_err .. " (Line " .. tostring(true_line) .. ")"
-                    end
+                    exe_func=compile_failure(split_err .. " (Line " .. tostring(true_line) .. ")")
                 else
                     local cmd = safe_trim(parts[1] or "")
                     table.remove(parts, 1)
+                    if src.validate_handoff then
+                        if cmd=="canvas" or cmd=="renderer" then
+                            local graphics_args={}
+                            for _,value in ipairs(parts) do
+                                if value=="->" then break end
+                                graphics_args[#graphics_args+1]=value
+                            end
+                            local problem=check_graphics_command(cmd,graphics_args)
+                            if problem then compile_failure("!"..cmd..": "..problem) end
+                        end
+                        src.check_calls=src.check_calls or {}
+                        src.check_calls[#src.check_calls+1]={cmd=cmd,args=parts,labels=labels,
+                            location=location or {file=src.program_file or "<script>",line=true_line}}
+                    end
                     parts._ui_parent=step_obj.ui_parent
+                    if location then
+                        parts._source_location=function(line) return locations[expanded_line+line-1] end
+                        if (cmd=="start_task" or cmd=="start_independent_task" or cmd=="spawn" or cmd=="run" or cmd=="worker") and
+                           parts[1] and parts[1]:match("^%s*{") then
+                            local open=clean_step:find("{",1,true)
+                            if open then
+                                local _,offset=clean_step:sub(1,open-1):gsub("\n","")
+                                parts._task_origin=function(line) return locations[expanded_line+offset+line-1] end
+                            end
+                        end
+                    end
                     -- Unknown command names may resolve to program-owned UI
                     -- controls at execution time. Preserve callback locations
                     -- without interpreting function arguments as UI syntax.
@@ -21646,9 +25566,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                     end
 
                     if cmd == "" then
-                        exe_func = function()
-                            return false, "Compile Error: Empty command at line " .. tostring(true_line)
-                        end
+                        exe_func=compile_failure("Compile Error: Empty command at line " .. tostring(true_line))
                     else
                         local should_validate = {
                             ["if"] = true,
@@ -21681,18 +25599,14 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                 if expr_to_validate and safe_trim(expr_to_validate) ~= "" then
                                     local ok, err = validate_expression_safely(src, expr_to_validate)
                                     if not ok then
-                                        exe_func = function()
-                                            return false, err .. " (Line " .. tostring(true_line) .. ")"
-                                        end
+                                        exe_func=compile_failure(err .. " (Line " .. tostring(true_line) .. ")")
                                     end
                                 end
                             else
                                 for _, arg in ipairs(parts) do
                                     local ok, err = validate_expression_safely(src, arg)
                                     if not ok then
-                                        exe_func = function()
-                                            return false, err .. " (Line " .. tostring(true_line) .. ")"
-                                        end
+                                        exe_func=compile_failure(err .. " (Line " .. tostring(true_line) .. ")")
                                         break
                                     end
                                 end
@@ -21701,7 +25615,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                         if not exe_func then
                             if INPUT_EVENTS and INPUT_EVENTS.is_handler(cmd,parts) then
                                 local handler,problem=INPUT_EVENTS.compile(src,parts,true_line,clean_step,cmd)
-                                if not handler then exe_func=function() return false,problem end
+                                if not handler then exe_func=compile_failure(problem)
                                 else parts._input_handler=handler;exe_func=compile_line(cmd,parts) end
                             elseif cmd == "fn" then
                                 local name = safe_trim(parts[1] or "")
@@ -21735,7 +25649,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                     end
                                 end
                                 if fn_error then
-                                    exe_func = function() return false, fn_error end
+                                    exe_func=compile_failure(fn_error)
                                 else
                                     src.functions = src.functions or {}
                                     local fn_ctx = src.next_context_id or 1
@@ -21743,7 +25657,11 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                     local inner = body:sub(2, -2) .. "\n!return |+|"
                                     src.function_contexts=src.function_contexts or {}
                                     src.function_contexts[fn_ctx]=name
-                                    local fn_queue, fn_labels = compile_block_text(src, inner, fn_ctx)
+                                    local body_at=clean_step:find(body,1,true) or 1
+                                    local _,header_lines=clean_step:sub(1,body_at-1):gsub("\n","")
+                                    local fn_queue, fn_labels = compile_block_text(src, inner, fn_ctx,nil,function(line)
+                                        return locations[expanded_line+header_lines+line-1]
+                                    end)
                                     local issue=fn_queue._function_label_error
                                     if issue then
                                         local body_at=clean_step:find(body,1,true) or 1
@@ -21751,7 +25669,7 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                         local message="Function Error: Global labels are not allowed inside function '"..
                                             name.."': "..issue.label.." (Line "..
                                             (true_line+header_lines+issue.line-1)..")"
-                                        exe_func=function() return false,message end
+                                        exe_func=compile_failure(message)
                                     else
                                         src.functions[name] = {
                                             index = 1, ctx = fn_ctx, global = true,
@@ -21774,12 +25692,10 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                 if is_global and function_owner then
                                     local message="Function Error: Global labels are not allowed inside function '"..
                                         function_owner.."': <"..name.."> (Line "..true_line..")"
-                                    exe_func=function() return false,message end
+                                    exe_func=compile_failure(message)
                                     queue._function_label_error={owner=function_owner,label="<"..name..">",line=true_line}
                                 elseif name == "" then
-                                    exe_func = function()
-                                        return false, "Compile Error: Empty label name at line " .. tostring(true_line)
-                                    end
+                                    exe_func=compile_failure("Compile Error: Empty label name at line " .. tostring(true_line))
                                 else
                                     local label_data = {
                                         index = #queue + 1,
@@ -21803,16 +25719,16 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
                                     end
                                 end
                             else
-                                exe_func = compile_line(cmd, parts)
+                                local problem
+                                exe_func,problem=compile_line(cmd,parts)
+                                if problem and src.validate_handoff then compile_failure(problem) end
                             end
                         end
                     end
                 end
             else
-                exe_func = function()
-                    return false, "Compile Error: Invalid statement at line " .. tostring(true_line) .. ": " ..
-                        tostring(clean_step)
-                end
+                exe_func=compile_failure("Compile Error: Invalid statement at line " .. tostring(true_line) .. ": " ..
+                        tostring(clean_step))
             end
 
             if exe_func then
@@ -21848,11 +25764,20 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
 
                 table.insert(queue, exe_func)
                 queue._line_map[#queue] = true_line
-                queue._command_map[#queue] = clean_step
+                queue._file_map[#queue] = location and location.file
+                queue._command_map[#queue] = step_obj.display or clean_step
                 queue._worker_steps[#queue] = worker_step
             end
         end
 
+        if timing and location and step~="" then
+            local ms=math.max(0,engine_tick_now_ms()-statement_started-(timing.compile_ms-statement_nested))
+            timing.files[location.file]=(timing.files[location.file] or 0)+ms
+            if not timing.slowest or ms>timing.slowest.ms then
+                local summary=redact_network_credentials(step):gsub("%s+"," ")
+                timing.slowest={file=location.file,line=location.line,ms=ms,text=summary:sub(1,160)}
+            end
+        end
         if active_skips[i] then
             for _, lbl in ipairs(active_skips[i]) do
                 labels[lbl] = {
@@ -21880,7 +25805,10 @@ function compile_block_text(src, raw_code, ctx_id, initial_ui_parent)
         end
     end
 
-    if ctx_id==0 and native_worker_warm_programs then native_worker_warm_programs(src,queue,labels) end
+    if ctx_id==0 and native_worker_warm_programs and not src.validate_handoff then native_worker_warm_programs(src,queue,labels) end
+    if timing then
+        timing.compile_ms=nested_before+math.max(0,engine_tick_now_ms()-compile_started)
+    end
     return queue, labels
 end
 
@@ -21967,6 +25895,7 @@ end
 function script_tick(fps)
     if obs and obs.utils and obs.utils.script_shutdown then return end
     local tick_start_ms = engine_tick_now_ms()
+    src.tick_slowest_command_ms,src.tick_slowest_command=nil,nil
     if engine_controls_boundary and not engine_controls_boundary(src) then return end
     if src.world3d_removed_source then
         local removed_name = src.world3d_removed_source
@@ -22361,7 +26290,7 @@ function script_tick(fps)
         src.async_resume_task = nil
         local processed_async = 0
         for i = async_start, 1, -1 do
-            if src.engine_control_pending or src.engine_scene_interrupted then break end
+            if src.engine_control_pending or src.engine_scene_interrupted or src.studio_debug_suspended then break end
             if processed_async > 0 and engine_tick_now_ms() >= tick_deadline_ms then
                 src.async_resume_index = i
                 src.async_resume_task = async_snapshot[i]
@@ -22483,6 +26412,8 @@ function script_tick(fps)
             src.state = {};
             break
         end
+
+        if src.studio_debug_hook and src.studio_debug_hook(src) then return end
 
         local profile_start=src.engine_diagnostics_enabled and engine_tick_now_ms() or nil
         local success, result, target = pcall(execute_func, src)
@@ -22823,15 +26754,14 @@ function script_tick(fps)
         local completed=src.runtime_completed_tick or {};src.runtime_completed_tick=completed
         for _,field in ipairs(runtime_tools.tick_fields) do completed[field]=src[field] end
     end
-    if src.tick_last_ms > math.max(tick_budget_ms * 2, 12) and
-        (not src.next_budget_warning_ms or tick_end_ms >= src.next_budget_warning_ms) then
-        src.next_budget_warning_ms = tick_end_ms + 5000
-        -- if obslua and obslua.script_log then
-        --     obslua.script_log(obslua.LOG_WARNING,
-        --         string.format("[4IM3-SCRIPT] Tick took %.1f ms (events %.1f, async %.1f, main %.1f, collision %.1f; budget %d ms). A single command or collision pass cannot be interrupted mid-operation.",
-        --             src.tick_last_ms, src.tick_last_events_ms, src.tick_last_async_ms,
-        --             src.tick_last_main_ms, src.tick_last_collision_ms, tick_budget_ms))
-        -- end
+    if src.engine_diagnostics_enabled and src.tick_slowest_command and
+        src.tick_last_ms > math.max(tick_budget_ms * 2,12) and
+        (not src.next_budget_warning_ms or tick_end_ms>=src.next_budget_warning_ms) then
+        src.next_budget_warning_ms=tick_end_ms+5000
+        local row=src.tick_slowest_command
+        obslua.script_log(obslua.LOG_WARNING,string.format(
+            "[4IM3-SCRIPT] %s:%d: %.1f ms in %s (tick %.1f ms, budget %.1f ms)",
+            row.file,row.line,src.tick_slowest_command_ms,row.command,src.tick_last_ms,tick_budget_ms))
     end
 end
 
